@@ -1,0 +1,2366 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace Tigrulya2000
+{
+    internal sealed class MainForm : Form
+    {
+        private static readonly string[] ThemeKeys = new string[] {
+            "header_bg", "header_title", "header_subtitle", "body_bg", "nav_bg",
+            "win_title_bg", "win_title_fg", "panel_bg", "link_color", "chat_bg",
+            "chat_text", "chat_user", "user_badge_bg"
+        };
+        private static readonly string[] ThemeLabels = new string[] {
+            "Шапка", "Заголовок", "Подзаголовок", "Фон", "Меню",
+            "Заголовки окон", "Текст заголовков", "Панели", "Ссылки",
+            "Фон чата", "Текст чата", "Имена в чате", "Бейдж"
+        };
+
+        private readonly string configFile;
+        private readonly string credentialsFile;
+        private string configWarning;
+        private CheckBox rememberPasswordCheckBox;
+        private string serverUrl;
+        private string token = "";
+        private string username = "";
+        private Dictionary<string, object> profile;
+        private Dictionary<string, object> activeTheme;
+        private readonly List<Dictionary<string, object>> chatMessages = new List<Dictionary<string, object>>();
+        private readonly List<int> chatMessageStarts = new List<int>();
+        private readonly List<int> chatMessageEnds = new List<int>();
+        private readonly List<Dictionary<string, object>> pmMessages = new List<Dictionary<string, object>>();
+        private readonly System.Windows.Forms.Timer chatTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer pmTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer refreshTimer = new System.Windows.Forms.Timer();
+        private long lastChatId;
+        private long lastPmId;
+        private int pmUserId;
+        private string pmUsername = "";
+        private bool chatBusy;
+        private bool chatSendBusy;
+        private bool pmBusy;
+        private bool pmSendBusy;
+        private bool refreshBusy;
+        private bool authBusy;
+        private bool updatingFriends;
+        private bool fullScreen;
+        private Rectangle windowedBounds;
+        private FormBorderStyle windowedBorderStyle;
+        private FormWindowState windowedState;
+        private long contextChatMessageId;
+        private int sessionVersion;
+        private Dictionary<string, object> replyTo;
+        private Dictionary<string, object> foundProfile;
+        private string foundPin = "";
+
+        private TextBox serverBox;
+        private Label brandLabel;
+        private TextBox loginNameBox;
+        private TextBox loginPasswordBox;
+        private TextBox registerNameBox;
+        private TextBox registerPasswordBox;
+        private TextBox registerConfirmBox;
+        private Label loginMessage;
+        private Label loginNote;
+        private Panel loginPanel;
+        private Panel loginContent;
+        private Panel workspaceHeader;
+        private TableLayoutPanel workspaceLayout;
+        private GroupBox serverGroup;
+        private GroupBox friendsSearchGroup;
+        private GroupBox loginGroup;
+        private GroupBox registerGroup;
+        private Button authModeButton;
+        private bool registrationMode;
+        private TabControl tabs;
+        private Label appStatus;
+        private Button logoutButton;
+        private Button fullScreenButton;
+        private RichTextBox chatLog;
+        private ContextMenu chatContextMenu;
+        private MenuItem replyToMessageMenuItem;
+        private MenuItem copyChatSelectionMenuItem;
+        private TextBox chatInput;
+        private Label replyLabel;
+        private Label pmTitle;
+        private RichTextBox pmLog;
+        private TextBox pmInput;
+        private ListBox friendsList;
+        private ListBox incomingList;
+        private ListBox outgoingList;
+        private ListBox pmFriendsList;
+        private Button acceptRequestButton;
+        private Button declineRequestButton;
+        private Button removeFriendButton;
+        private Button cancelRequestButton;
+        private TextBox pinBox;
+        private Label pinCaption;
+        private Button findPinButton;
+        private Label searchResult;
+        private Button searchAction;
+        private TextBox profileStatus;
+        private TextBox profileAbout;
+        private Label profileIdentity;
+        private ComboBox presetBox;
+        private Label presetLabel;
+        private readonly TextBox[] themeBoxes = new TextBox[13];
+        private readonly Label[] themeLabels = new Label[13];
+        private readonly Panel[] themeSwatches = new Panel[13];
+        private Button saveThemeButton;
+        private Button resetThemeButton;
+        private Button generateThemeButton;
+        private Label themeHint;
+        private readonly Label notificationsLabel;
+        private readonly Random random = new Random();
+
+        private delegate void ApiCallback(ApiResult result);
+
+        public MainForm()
+        {
+            Text = "Tigrulya2000";
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Tahoma", 8.25f);
+            BackColor = SystemColors.Control;
+            configFile = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Tigrulya2000\\client.ini");
+            credentialsFile = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Tigrulya2000\\credentials.dat");
+            serverUrl = LoadServerUrl();
+            notificationsLabel = new Label();
+            activeTheme = DefaultTheme();
+
+            BuildLogin();
+            chatTimer.Interval = 2000;
+            chatTimer.Tick += new EventHandler(PollChat);
+            pmTimer.Interval = 3000;
+            pmTimer.Tick += new EventHandler(PollPrivateMessages);
+            refreshTimer.Interval = 10000;
+            refreshTimer.Tick += new EventHandler(RefreshAccountData);
+            FormClosed += new FormClosedEventHandler(OnFormClosed);
+        }
+
+        private string LoadServerUrl()
+        {
+            try
+            {
+                if (File.Exists(configFile))
+                {
+                    string saved = File.ReadAllText(configFile, Encoding.UTF8).Trim();
+                    if (saved.Length > 0) return ApiClient.NormalizeUrl(saved);
+                }
+            }
+            catch (IOException exception) { configWarning = "Не удалось прочитать сохранённый адрес сервера: " + exception.Message; }
+            catch (UnauthorizedAccessException exception) { configWarning = "Нет доступа к настройке сервера: " + exception.Message; }
+            catch (ArgumentException exception) { configWarning = "В настройке сервера указан неверный адрес: " + exception.Message; }
+            catch (SecurityException exception) { configWarning = "Windows запретила чтение настройки сервера: " + exception.Message; }
+            return "http://localhost:3000";
+        }
+
+        private void SaveServerUrl()
+        {
+            ApiClient.NormalizeUrl(serverBox.Text);
+            string directory = Path.GetDirectoryName(configFile);
+            if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+            File.WriteAllText(configFile, serverBox.Text.Trim().TrimEnd('/'), Encoding.UTF8);
+            serverUrl = ApiClient.NormalizeUrl(serverBox.Text);
+            configWarning = null;
+        }
+
+        private void LoadRememberedCredentials()
+        {
+            if (!File.Exists(credentialsFile)) return;
+            try
+            {
+                string[] fields = File.ReadAllText(credentialsFile, Encoding.ASCII).Split('\n');
+                if (fields.Length != 3 || fields[0].TrimEnd('\r') != "1")
+                    throw new FormatException("Файл сохранённого пароля имеет неверный формат.");
+                loginNameBox.Text = Encoding.UTF8.GetString(Convert.FromBase64String(fields[1].TrimEnd('\r')));
+                loginPasswordBox.Text = UnprotectPassword(fields[2].Trim());
+                rememberPasswordCheckBox.Checked = true;
+            }
+            catch (IOException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (UnauthorizedAccessException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (SecurityException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (FormatException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (CryptographicException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (Win32Exception exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (DllNotFoundException exception) { SetCredentialLoadWarning(exception.Message); }
+            catch (EntryPointNotFoundException exception) { SetCredentialLoadWarning(exception.Message); }
+        }
+
+        private void SetCredentialLoadWarning(string message)
+        {
+            string warning = "Не удалось загрузить сохранённый пароль: " + message;
+            configWarning = String.IsNullOrEmpty(configWarning) ? warning : configWarning + " " + warning;
+        }
+
+        private void SaveRememberedCredentials()
+        {
+            if (!rememberPasswordCheckBox.Checked)
+            {
+                if (File.Exists(credentialsFile)) File.Delete(credentialsFile);
+                return;
+            }
+
+            string directory = Path.GetDirectoryName(credentialsFile);
+            if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+            string username = Convert.ToBase64String(Encoding.UTF8.GetBytes(loginNameBox.Text));
+            string encryptedPassword = ProtectPassword(loginPasswordBox.Text);
+            File.WriteAllText(credentialsFile, "1\n" + username + "\n" + encryptedPassword, Encoding.ASCII);
+        }
+
+        private static string ProtectPassword(string password)
+        {
+            DataBlob input = CreateDataBlob(Encoding.UTF8.GetBytes(password));
+            DataBlob output = new DataBlob();
+            try
+            {
+                if (!CryptProtectData(ref input, "Tigrulya2000", IntPtr.Zero, IntPtr.Zero,
+                    IntPtr.Zero, 1, out output))
+                    throw new CryptographicException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                return Convert.ToBase64String(ReadDataBlob(output));
+            }
+            finally
+            {
+                if (input.pbData != IntPtr.Zero) Marshal.FreeHGlobal(input.pbData);
+                if (output.pbData != IntPtr.Zero) LocalFree(output.pbData);
+            }
+        }
+
+        private static string UnprotectPassword(string encryptedPassword)
+        {
+            byte[] encrypted = Convert.FromBase64String(encryptedPassword);
+            DataBlob input = CreateDataBlob(encrypted);
+            DataBlob output = new DataBlob();
+            IntPtr description = IntPtr.Zero;
+            try
+            {
+                if (!CryptUnprotectData(ref input, out description, IntPtr.Zero, IntPtr.Zero,
+                    IntPtr.Zero, 1, out output))
+                    throw new CryptographicException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                return Encoding.UTF8.GetString(ReadDataBlob(output));
+            }
+            finally
+            {
+                if (input.pbData != IntPtr.Zero) Marshal.FreeHGlobal(input.pbData);
+                if (output.pbData != IntPtr.Zero) LocalFree(output.pbData);
+                if (description != IntPtr.Zero) LocalFree(description);
+            }
+        }
+
+        private static DataBlob CreateDataBlob(byte[] data)
+        {
+            DataBlob blob = new DataBlob();
+            blob.cbData = data.Length;
+            if (data.Length > 0)
+            {
+                blob.pbData = Marshal.AllocHGlobal(data.Length);
+                Marshal.Copy(data, 0, blob.pbData, data.Length);
+            }
+            return blob;
+        }
+
+        private static byte[] ReadDataBlob(DataBlob blob)
+        {
+            if (blob.cbData < 0 || (blob.cbData > 0 && blob.pbData == IntPtr.Zero))
+                throw new CryptographicException("Windows вернула повреждённые данные пароля.");
+            byte[] data = new byte[blob.cbData];
+            if (data.Length > 0) Marshal.Copy(blob.pbData, data, 0, data.Length);
+            return data;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DataBlob
+        {
+            public int cbData;
+            public IntPtr pbData;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool CryptProtectData(ref DataBlob dataIn, string description,
+            IntPtr optionalEntropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob dataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool CryptUnprotectData(ref DataBlob dataIn, out IntPtr description,
+            IntPtr optionalEntropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob dataOut);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        private void BuildLogin()
+        {
+            registrationMode = false;
+            activeTheme = DefaultTheme();
+            BackColor = SystemColors.Control;
+            SetWindowLayout(false);
+            Controls.Clear();
+            loginPanel = new Panel();
+            loginPanel.Dock = DockStyle.Fill;
+            loginPanel.AutoScroll = true;
+            loginPanel.AutoScrollMinSize = new Size(620, 420);
+            Controls.Add(loginPanel);
+            loginContent = new Panel();
+            loginContent.SetBounds(0, 0, 620, 420);
+            loginPanel.Controls.Add(loginContent);
+            loginPanel.Resize += new EventHandler(LoginPanelResized);
+
+            Label title = new Label();
+            title.Text = "Tigrulya2000";
+            title.Font = new Font("Tahoma", 18, FontStyle.Bold);
+            title.ForeColor = Color.FromArgb(10, 36, 106);
+            title.TextAlign = ContentAlignment.MiddleCenter;
+            title.SetBounds(30, 8, 560, 36);
+            loginContent.Controls.Add(title);
+
+            Label subtitle = new Label();
+            subtitle.Text = "Настольный чат для Windows 2000 и новее";
+            subtitle.ForeColor = SystemColors.GrayText;
+            subtitle.TextAlign = ContentAlignment.MiddleCenter;
+            subtitle.SetBounds(30, 44, 560, 22);
+            loginContent.Controls.Add(subtitle);
+
+            serverGroup = new GroupBox();
+            serverGroup.Text = "Подключение к серверу";
+            serverGroup.SetBounds(55, 78, 510, 78);
+            loginContent.Controls.Add(serverGroup);
+            Label serverLabel = new Label();
+            serverLabel.Text = "Адрес API:";
+            serverLabel.SetBounds(14, 22, 120, 20);
+            serverGroup.Controls.Add(serverLabel);
+            serverBox = new TextBox();
+            serverBox.Text = serverUrl;
+            serverBox.SetBounds(14, 42, 350, 22);
+            serverGroup.Controls.Add(serverBox);
+            Button saveServer = new Button();
+            saveServer.Text = "Сохранить адрес";
+            saveServer.SetBounds(372, 40, 122, 26);
+            saveServer.Click += new EventHandler(SaveServerClicked);
+            serverGroup.Controls.Add(saveServer);
+
+            loginGroup = new GroupBox();
+            loginGroup.Text = "Вход в аккаунт";
+            loginGroup.SetBounds(55, 164, 510, 144);
+            loginContent.Controls.Add(loginGroup);
+            AddField(loginGroup, "Имя пользователя:", 18, 28, out loginNameBox);
+            AddField(loginGroup, "Пароль:", 18, 70, out loginPasswordBox);
+            loginPasswordBox.UseSystemPasswordChar = true;
+            rememberPasswordCheckBox = new CheckBox();
+            rememberPasswordCheckBox.Text = "Сохранить пароль";
+            rememberPasswordCheckBox.SetBounds(18, 101, 190, 24);
+            loginGroup.Controls.Add(rememberPasswordCheckBox);
+            LoadRememberedCredentials();
+            Button loginButton = new Button();
+            loginButton.Text = "Войти";
+            loginButton.SetBounds(400, 98, 88, 26);
+            loginButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            loginButton.Click += new EventHandler(LoginClicked);
+            loginGroup.Controls.Add(loginButton);
+
+            registerGroup = new GroupBox();
+            registerGroup.Text = "Новый аккаунт";
+            registerGroup.SetBounds(55, 164, 510, 176);
+            registerGroup.Visible = false;
+            loginContent.Controls.Add(registerGroup);
+            AddField(registerGroup, "Имя пользователя:", 18, 28, out registerNameBox);
+            AddField(registerGroup, "Пароль:", 18, 70, out registerPasswordBox);
+            AddField(registerGroup, "Повторите пароль:", 18, 112, out registerConfirmBox);
+            registerPasswordBox.UseSystemPasswordChar = true;
+            registerConfirmBox.UseSystemPasswordChar = true;
+            Button registerButton = new Button();
+            registerButton.Text = "Регистрация";
+            registerButton.SetBounds(378, 140, 110, 26);
+            registerButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            registerButton.Click += new EventHandler(RegisterClicked);
+            registerGroup.Controls.Add(registerButton);
+
+            authModeButton = new Button();
+            authModeButton.Text = "Нет аккаунта? Создать";
+            authModeButton.FlatStyle = FlatStyle.Flat;
+            authModeButton.ForeColor = Color.FromArgb(0, 51, 153);
+            authModeButton.SetBounds(55, 314, 190, 26);
+            authModeButton.Click += new EventHandler(AuthModeClicked);
+            loginContent.Controls.Add(authModeButton);
+
+            loginMessage = new Label();
+            loginMessage.ForeColor = Color.DarkRed;
+            loginMessage.SetBounds(55, 346, 510, 34);
+            if (!String.IsNullOrEmpty(configWarning))
+                loginMessage.Text = configWarning;
+            loginContent.Controls.Add(loginMessage);
+
+            loginNote = new Label();
+            loginNote.Text = ".NET Framework 2.0 · Win32 controls · настройки сервера сохраняются локально";
+            loginNote.ForeColor = SystemColors.GrayText;
+            loginNote.TextAlign = ContentAlignment.MiddleCenter;
+            loginNote.SetBounds(20, 382, 580, 22);
+            loginContent.Controls.Add(loginNote);
+            PositionLoginContent();
+        }
+
+        private void LoginPanelResized(object sender, EventArgs e)
+        {
+            PositionLoginContent();
+        }
+
+        private void PositionLoginContent()
+        {
+            if (loginPanel == null || loginContent == null) return;
+            int x = Math.Max(0, (loginPanel.ClientSize.Width - loginContent.Width) / 2);
+            int y = Math.Max(0, (loginPanel.ClientSize.Height - loginContent.Height) / 2);
+            loginContent.Location = new Point(x, y);
+        }
+
+        private void AuthModeClicked(object sender, EventArgs e)
+        {
+            if (authBusy) return;
+            registrationMode = !registrationMode;
+            loginGroup.Visible = !registrationMode;
+            registerGroup.Visible = registrationMode;
+            authModeButton.Text = registrationMode
+                ? "Уже есть аккаунт? Войти"
+                : "Нет аккаунта? Создать";
+            int groupHeight = registrationMode ? 176 : 144;
+            int modeButtonY = 164 + groupHeight + 6;
+            authModeButton.SetBounds(55, modeButtonY, 190, 26);
+            loginMessage.SetBounds(55, modeButtonY + 32, 510, 34);
+            loginNote.SetBounds(20, modeButtonY + 68, 580, 22);
+            loginContent.Height = modeButtonY + 106;
+            loginPanel.AutoScrollMinSize = new Size(620, loginContent.Height);
+            PositionLoginContent();
+            loginMessage.Text = registrationMode || String.IsNullOrEmpty(configWarning)
+                ? "" : configWarning;
+            loginMessage.ForeColor = Color.DarkRed;
+            if (registrationMode) registerNameBox.Focus();
+            else loginNameBox.Focus();
+        }
+
+        private static void AddField(Control parent, string label, int x, int y, out TextBox box)
+        {
+            Label caption = new Label();
+            caption.Text = label;
+            caption.SetBounds(x, y, 132, 20);
+            parent.Controls.Add(caption);
+            box = new TextBox();
+            box.SetBounds(x + 137, y - 2, Math.Max(170, parent.ClientSize.Width - x - 155), 22);
+            parent.Controls.Add(box);
+        }
+
+        private void SaveServerClicked(object sender, EventArgs e)
+        {
+            try
+            {
+                SaveServerUrl();
+                loginMessage.Text = "Адрес сервера сохранён.";
+                loginMessage.ForeColor = Color.DarkGreen;
+            }
+            catch (ArgumentException exception)
+            {
+                loginMessage.Text = exception.Message;
+                loginMessage.ForeColor = Color.DarkRed;
+            }
+            catch (IOException exception) { ShowLoginError(new ApiResult(exception.Message)); }
+            catch (UnauthorizedAccessException exception) { ShowLoginError(new ApiResult(exception.Message)); }
+            catch (SecurityException exception) { ShowLoginError(new ApiResult(exception.Message)); }
+        }
+
+        private void LoginClicked(object sender, EventArgs e)
+        {
+            if (authBusy || !PrepareServer()) return;
+            authBusy = true;
+            loginMessage.Text = "Подключение...";
+            Dictionary<string, object> body = MakeObject();
+            body["username"] = loginNameBox.Text;
+            body["password"] = loginPasswordBox.Text;
+            RunApi("POST", "/api/login", body, "", delegate(ApiResult result)
+            {
+                authBusy = false;
+                if (!result.Ok) { ShowLoginError(result); return; }
+                string credentialWarning = null;
+                try { SaveRememberedCredentials(); }
+                catch (IOException exception) { credentialWarning = exception.Message; }
+                catch (UnauthorizedAccessException exception) { credentialWarning = exception.Message; }
+                catch (SecurityException exception) { credentialWarning = exception.Message; }
+                catch (CryptographicException exception) { credentialWarning = exception.Message; }
+                catch (Win32Exception exception) { credentialWarning = exception.Message; }
+                catch (DllNotFoundException exception) { credentialWarning = exception.Message; }
+                catch (EntryPointNotFoundException exception) { credentialWarning = exception.Message; }
+                StartSession(result);
+                if (credentialWarning != null)
+                    MessageBox.Show(this, "Не удалось обновить сохранённый пароль: " + credentialWarning,
+                        "Tigrulya2000", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+        }
+
+        private void RegisterClicked(object sender, EventArgs e)
+        {
+            if (authBusy || !PrepareServer()) return;
+            if (registerPasswordBox.Text != registerConfirmBox.Text)
+            {
+                loginMessage.Text = "Пароли не совпадают.";
+                return;
+            }
+            Dictionary<string, object> body = MakeObject();
+            body["username"] = registerNameBox.Text;
+            body["password"] = registerPasswordBox.Text;
+            authBusy = true;
+            loginMessage.Text = "Регистрация...";
+            RunApi("POST", "/api/register", body, "", delegate(ApiResult result)
+            {
+                authBusy = false;
+                if (!result.Ok) { ShowLoginError(result); return; }
+                StartSession(result);
+            });
+        }
+
+        private bool PrepareServer()
+        {
+            try
+            {
+                SaveServerUrl();
+                return true;
+            }
+            catch (ArgumentException exception)
+            {
+                loginMessage.Text = exception.Message;
+                loginMessage.ForeColor = Color.DarkRed;
+                return false;
+            }
+            catch (IOException exception) { loginMessage.Text = exception.Message; return false; }
+            catch (UnauthorizedAccessException exception) { loginMessage.Text = exception.Message; return false; }
+            catch (SecurityException exception) { loginMessage.Text = exception.Message; return false; }
+        }
+
+        private void ShowLoginError(ApiResult result)
+        {
+            loginMessage.ForeColor = Color.DarkRed;
+            loginMessage.Text = String.IsNullOrEmpty(result.Error) ? "Не удалось войти." : result.Error;
+        }
+
+        private void StartSession(ApiResult result)
+        {
+            sessionVersion++;
+            chatBusy = false;
+            chatSendBusy = false;
+            pmBusy = false;
+            pmSendBusy = false;
+            refreshBusy = false;
+            token = JsonValue.String(result.Data, "token");
+            username = JsonValue.String(result.Data, "username");
+            if (token.Length == 0)
+            {
+                ShowLoginError(new ApiResult("Сервер не вернул токен сессии."));
+                return;
+            }
+            BuildWorkspace();
+            LoadInitialData();
+        }
+
+        private void BuildWorkspace()
+        {
+            SetWindowLayout(true);
+            Controls.Clear();
+            workspaceLayout = new TableLayoutPanel();
+            workspaceLayout.Dock = DockStyle.Fill;
+            workspaceLayout.ColumnCount = 1;
+            workspaceLayout.RowCount = 3;
+            workspaceLayout.Margin = Padding.Empty;
+            workspaceLayout.Padding = Padding.Empty;
+            workspaceLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            workspaceLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            workspaceLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            workspaceLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            Controls.Add(workspaceLayout);
+
+            workspaceHeader = new Panel();
+            workspaceHeader.Dock = DockStyle.Fill;
+            workspaceHeader.Margin = Padding.Empty;
+            workspaceHeader.BackColor = Color.FromArgb(10, 36, 106);
+            workspaceHeader.Resize += new EventHandler(WorkspaceHeaderResized);
+            workspaceLayout.Controls.Add(workspaceHeader, 0, 0);
+
+            brandLabel = new Label();
+            brandLabel.Text = "Tigrulya2000";
+            brandLabel.ForeColor = Color.White;
+            brandLabel.Font = new Font("Tahoma", 10, FontStyle.Bold);
+            brandLabel.SetBounds(12, 10, 220, 22);
+            workspaceHeader.Controls.Add(brandLabel);
+
+            notificationsLabel.Text = "Пользователь: " + username;
+            notificationsLabel.ForeColor = Color.White;
+            notificationsLabel.TextAlign = ContentAlignment.MiddleRight;
+            notificationsLabel.AutoEllipsis = true;
+            workspaceHeader.Controls.Add(notificationsLabel);
+
+            logoutButton = new Button();
+            logoutButton.Text = "Выход";
+            logoutButton.Click += new EventHandler(LogoutClicked);
+            workspaceHeader.Controls.Add(logoutButton);
+            fullScreenButton = new Button();
+            fullScreenButton.Text = "Полный экран";
+            fullScreenButton.Click += new EventHandler(FullScreenClicked);
+            workspaceHeader.Controls.Add(fullScreenButton);
+            LayoutWorkspaceHeader();
+
+            tabs = new TabControl();
+            tabs.Dock = DockStyle.Fill;
+            tabs.Margin = Padding.Empty;
+            workspaceLayout.Controls.Add(tabs, 0, 1);
+            BuildChatTab();
+            BuildFriendsTab();
+            BuildPrivateTab();
+            BuildProfileTab();
+            BuildThemeTab();
+
+            appStatus = new Label();
+            appStatus.Text = "Подключено к " + serverUrl;
+            appStatus.BorderStyle = BorderStyle.Fixed3D;
+            appStatus.Dock = DockStyle.Fill;
+            appStatus.Margin = Padding.Empty;
+            appStatus.AutoEllipsis = true;
+            workspaceLayout.Controls.Add(appStatus, 0, 2);
+            refreshTimer.Start();
+        }
+
+        private void WorkspaceHeaderResized(object sender, EventArgs e)
+        {
+            LayoutWorkspaceHeader();
+        }
+
+        private void LayoutWorkspaceHeader()
+        {
+            if (workspaceHeader == null || notificationsLabel == null ||
+                logoutButton == null || fullScreenButton == null) return;
+            int logoutWidth = 72;
+            int fullScreenWidth = 110;
+            int logoutLeft = Math.Max(240, workspaceHeader.ClientSize.Width - logoutWidth - 12);
+            int fullScreenLeft = logoutLeft - fullScreenWidth - 8;
+            if (workspaceLayout != null && workspaceLayout.RowStyles.Count > 0)
+                workspaceLayout.RowStyles[0].Height = 42;
+            brandLabel.Text = "Tigrulya2000";
+            brandLabel.Font = new Font("Tahoma", 10, FontStyle.Bold);
+            brandLabel.TextAlign = ContentAlignment.MiddleLeft;
+            brandLabel.SetBounds(12, 10, 220, 22);
+            logoutButton.SetBounds(logoutLeft, 7, logoutWidth, 27);
+            fullScreenButton.Text = fullScreen ? "Оконный режим" : "Полный экран";
+            fullScreenButton.SetBounds(fullScreenLeft, 7, fullScreenWidth, 27);
+            notificationsLabel.TextAlign = ContentAlignment.MiddleRight;
+            notificationsLabel.SetBounds(240, 10, Math.Max(0, fullScreenLeft - 252), 22);
+        }
+
+        private void FullScreenClicked(object sender, EventArgs e)
+        {
+            ToggleFullScreen();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.F11)
+            {
+                ToggleFullScreen();
+                return true;
+            }
+            if (keyData == Keys.Escape && fullScreen)
+            {
+                ToggleFullScreen();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void ToggleFullScreen()
+        {
+            if (!fullScreen)
+            {
+                windowedBounds = Bounds;
+                windowedBorderStyle = FormBorderStyle;
+                windowedState = WindowState;
+                Screen screen = Screen.FromControl(this);
+                fullScreen = true;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Normal;
+                Bounds = screen.Bounds;
+            }
+            else
+            {
+                fullScreen = false;
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = windowedBorderStyle;
+                Bounds = windowedBounds;
+                WindowState = windowedState;
+            }
+            LayoutWorkspaceHeader();
+        }
+
+        private void SetWindowLayout(bool workspace)
+        {
+            Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
+            int minimumWidth = workspace ? 760 : 660;
+            int minimumHeight = workspace ? 520 : 520;
+            int windowWidth = workspace ? 960 : 700;
+            int windowHeight = workspace ? 680 : 560;
+            MinimumSize = new Size(Math.Min(minimumWidth, workArea.Width),
+                Math.Min(minimumHeight, workArea.Height));
+            if (fullScreen)
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Normal;
+                Bounds = Screen.FromControl(this).Bounds;
+                return;
+            }
+            Size = new Size(Math.Min(windowWidth, workArea.Width),
+                Math.Min(windowHeight, workArea.Height));
+            if (IsHandleCreated)
+                Location = new Point(
+                    workArea.Left + (workArea.Width - Width) / 2,
+                    workArea.Top + (workArea.Height - Height) / 2);
+        }
+
+        private TabPage NewTab(string title)
+        {
+            TabPage page = new TabPage(title);
+            page.BackColor = SystemColors.Control;
+            page.UseVisualStyleBackColor = false;
+            tabs.TabPages.Add(page);
+            return page;
+        }
+
+        private void BuildChatTab()
+        {
+            TabPage page = NewTab("Общий чат");
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Margin = Padding.Empty;
+            layout.Padding = new Padding(8);
+            layout.ColumnCount = 1;
+            layout.RowCount = 3;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            page.Controls.Add(layout);
+
+            chatLog = NewChatLog();
+            chatLog.Dock = DockStyle.Fill;
+            chatLog.Margin = new Padding(0, 0, 0, 6);
+            chatLog.MouseUp += new MouseEventHandler(ChatLogMouseUp);
+            chatLog.MouseMove += new MouseEventHandler(ChatLogMouseMove);
+            chatLog.KeyDown += new KeyEventHandler(ChatLogKeyDown);
+            chatLog.KeyUp += new KeyEventHandler(ChatLogKeyUp);
+            chatLog.MouseLeave += new EventHandler(ChatLogMouseLeave);
+            chatContextMenu = new ContextMenu();
+            replyToMessageMenuItem = new MenuItem("Ответить на это сообщение");
+            replyToMessageMenuItem.Click += new EventHandler(ReplyToContextMessageClicked);
+            copyChatSelectionMenuItem = new MenuItem("Копировать выделенное");
+            copyChatSelectionMenuItem.Click += new EventHandler(CopyChatSelectionClicked);
+            chatContextMenu.MenuItems.Add(replyToMessageMenuItem);
+            chatContextMenu.MenuItems.Add(copyChatSelectionMenuItem);
+            chatContextMenu.Popup += new EventHandler(ChatContextMenuPopup);
+            chatLog.ContextMenu = chatContextMenu;
+            layout.Controls.Add(chatLog, 0, 0);
+
+            TableLayoutPanel replyRow = new TableLayoutPanel();
+            replyRow.Dock = DockStyle.Fill;
+            replyRow.Margin = new Padding(0, 0, 0, 4);
+            replyRow.ColumnCount = 2;
+            replyRow.RowCount = 1;
+            replyRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            replyRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));
+            replyRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(replyRow, 0, 1);
+
+            replyLabel = new Label();
+            replyLabel.Text = "Правый щелчок по сообщению — ответ";
+            replyLabel.AutoEllipsis = true;
+            replyLabel.TextAlign = ContentAlignment.MiddleLeft;
+            replyLabel.Dock = DockStyle.Fill;
+            replyLabel.Margin = new Padding(0, 0, 6, 0);
+            replyRow.Controls.Add(replyLabel, 0, 0);
+            Button clear = new Button();
+            clear.Text = "Сбросить ответ";
+            clear.Dock = DockStyle.Fill;
+            clear.Margin = Padding.Empty;
+            clear.Click += new EventHandler(ClearReplyClicked);
+            replyRow.Controls.Add(clear, 1, 0);
+
+            TableLayoutPanel inputRow = new TableLayoutPanel();
+            inputRow.Dock = DockStyle.Fill;
+            inputRow.Margin = Padding.Empty;
+            inputRow.ColumnCount = 2;
+            inputRow.RowCount = 1;
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
+            inputRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(inputRow, 0, 2);
+            chatInput = new TextBox();
+            chatInput.MaxLength = 500;
+            chatInput.Dock = DockStyle.Fill;
+            chatInput.Margin = new Padding(0, 0, 8, 0);
+            inputRow.Controls.Add(chatInput, 0, 0);
+            Button send = new Button();
+            send.Text = "Отправить";
+            send.Dock = DockStyle.Fill;
+            send.Margin = Padding.Empty;
+            send.Click += new EventHandler(SendChatClicked);
+            inputRow.Controls.Add(send, 1, 0);
+            chatInput.KeyDown += new KeyEventHandler(ChatInputKeyDown);
+        }
+
+        private void BuildFriendsTab()
+        {
+            TabPage page = NewTab("Друзья");
+            friendsSearchGroup = new GroupBox();
+            friendsSearchGroup.Text = "Найти пользователя";
+            page.Controls.Add(friendsSearchGroup);
+            pinCaption = new Label();
+            pinCaption.Text = "Добавить по PIN (8 цифр)";
+            friendsSearchGroup.Controls.Add(pinCaption);
+            pinBox = new TextBox();
+            pinBox.MaxLength = 8;
+            friendsSearchGroup.Controls.Add(pinBox);
+            findPinButton = new Button();
+            findPinButton.Text = "Найти";
+            findPinButton.Click += new EventHandler(SearchPinClicked);
+            friendsSearchGroup.Controls.Add(findPinButton);
+            searchResult = new Label();
+            searchResult.AutoSize = false;
+            searchResult.AutoEllipsis = true;
+            searchResult.BorderStyle = BorderStyle.FixedSingle;
+            friendsSearchGroup.Controls.Add(searchResult);
+            searchAction = new Button();
+            searchAction.Visible = false;
+            searchAction.Click += new EventHandler(SearchActionClicked);
+            friendsSearchGroup.Controls.Add(searchAction);
+
+            AddListGroup(page, "Друзья", 0, 0, 100, 100, out friendsList);
+            AddListGroup(page, "Входящие заявки", 0, 0, 100, 100, out incomingList);
+            AddListGroup(page, "Исходящие заявки", 0, 0, 100, 100, out outgoingList);
+
+            acceptRequestButton = new Button();
+            acceptRequestButton.Text = "Принять";
+            acceptRequestButton.Click += new EventHandler(AcceptRequestClicked);
+            page.Controls.Add(acceptRequestButton);
+            declineRequestButton = new Button();
+            declineRequestButton.Text = "Отклонить";
+            declineRequestButton.Click += new EventHandler(DeclineRequestClicked);
+            page.Controls.Add(declineRequestButton);
+            removeFriendButton = new Button();
+            removeFriendButton.Text = "Удалить друга";
+            removeFriendButton.Click += new EventHandler(RemoveFriendClicked);
+            page.Controls.Add(removeFriendButton);
+            cancelRequestButton = new Button();
+            cancelRequestButton.Text = "Отменить заявку";
+            cancelRequestButton.Click += new EventHandler(CancelRequestClicked);
+            page.Controls.Add(cancelRequestButton);
+
+            page.Resize += new EventHandler(FriendsPageResized);
+            LayoutFriendsPage(page);
+        }
+
+        private void FriendsPageResized(object sender, EventArgs e)
+        {
+            LayoutFriendsPage((TabPage)sender);
+        }
+
+        private void LayoutFriendsPage(TabPage page)
+        {
+            if (page == null || friendsList == null || incomingList == null || outgoingList == null) return;
+            int width = Math.Max(320, page.ClientSize.Width);
+            int margin = 8;
+            int gap = 8;
+            int searchHeight = 164;
+            int columnWidth = Math.Max(140, (width - margin * 2 - gap) / 2);
+            int listsTop = margin + searchHeight + 8;
+            int groupHeight = 206;
+            int actionTop = listsTop + groupHeight + 5;
+            int outgoingTop = actionTop + 34;
+            int outgoingHeight = 148;
+            int end = outgoingTop + outgoingHeight + 38;
+
+            page.AutoScroll = true;
+            page.AutoScrollMinSize = new Size(0, end + margin);
+            friendsSearchGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            friendsSearchGroup.SetBounds(margin, margin, width - margin * 2, searchHeight);
+            pinCaption.SetBounds(12, 20, 190, 18);
+            pinBox.SetBounds(12, 42, Math.Min(190, Math.Max(110, width / 3)), 24);
+            findPinButton.SetBounds(pinBox.Right + 8, 41, 82, 27);
+            searchResult.SetBounds(12, 74, width - margin * 2 - 24, 50);
+            searchAction.SetBounds(12, 128, Math.Min(190, width - 48), 25);
+
+            int left = margin;
+            int right = margin + columnWidth + gap;
+            Control friendsGroup = friendsList.Parent;
+            Control incomingGroup = incomingList.Parent;
+            friendsGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            incomingGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            friendsGroup.SetBounds(left, listsTop, columnWidth, groupHeight);
+            incomingGroup.SetBounds(right, listsTop, columnWidth, groupHeight);
+            friendsList.SetBounds(10, 22, columnWidth - 22, groupHeight - 32);
+            incomingList.SetBounds(10, 22, columnWidth - 22, groupHeight - 32);
+
+            int actionWidth = Math.Max(64, (columnWidth - 8) / 2);
+            acceptRequestButton.SetBounds(right, actionTop, actionWidth, 27);
+            declineRequestButton.SetBounds(right + actionWidth + 8, actionTop, actionWidth, 27);
+            removeFriendButton.SetBounds(left, actionTop, Math.Min(160, columnWidth), 27);
+
+            Control outgoingGroup = outgoingList.Parent;
+            outgoingGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            outgoingGroup.SetBounds(margin, outgoingTop, width - margin * 2, outgoingHeight);
+            outgoingList.SetBounds(10, 22, width - margin * 2 - 22, outgoingHeight - 32);
+            cancelRequestButton.SetBounds(margin, outgoingTop + outgoingHeight + 5,
+                Math.Min(170, width - margin * 2), 27);
+        }
+
+        private void BuildPrivateTab()
+        {
+            TabPage page = NewTab("Личные сообщения");
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Margin = Padding.Empty;
+            layout.Padding = new Padding(8);
+            layout.ColumnCount = 2;
+            layout.RowCount = 1;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 220));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            page.Controls.Add(layout);
+
+            AddListGroup(page, "Выберите друга", 0, 0, 100, 100, out pmFriendsList);
+            Control friendGroup = pmFriendsList.Parent;
+            friendGroup.Dock = DockStyle.Fill;
+            friendGroup.Margin = new Padding(0, 0, 8, 0);
+            layout.Controls.Add(friendGroup, 0, 0);
+            pmFriendsList.Dock = DockStyle.Fill;
+            pmFriendsList.Margin = new Padding(6, 22, 6, 6);
+            pmFriendsList.SelectedIndexChanged += new EventHandler(PmFriendSelected);
+
+            TableLayoutPanel conversation = new TableLayoutPanel();
+            conversation.Dock = DockStyle.Fill;
+            conversation.Margin = Padding.Empty;
+            conversation.ColumnCount = 1;
+            conversation.RowCount = 3;
+            conversation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            conversation.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            conversation.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            conversation.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            layout.Controls.Add(conversation, 1, 0);
+
+            pmTitle = new Label();
+            pmTitle.Text = "Выберите друга слева";
+            pmTitle.Font = new Font("Tahoma", 9, FontStyle.Bold);
+            pmTitle.AutoEllipsis = true;
+            pmTitle.Dock = DockStyle.Fill;
+            pmTitle.Margin = new Padding(0, 0, 0, 5);
+            conversation.Controls.Add(pmTitle, 0, 0);
+            pmLog = NewChatLog();
+            pmLog.Dock = DockStyle.Fill;
+            pmLog.Margin = new Padding(0, 0, 0, 6);
+            pmLog.MouseUp += new MouseEventHandler(ChatLogMouseUp);
+            pmLog.MouseMove += new MouseEventHandler(ChatLogMouseMove);
+            pmLog.KeyDown += new KeyEventHandler(ChatLogKeyDown);
+            pmLog.KeyUp += new KeyEventHandler(ChatLogKeyUp);
+            pmLog.MouseLeave += new EventHandler(ChatLogMouseLeave);
+            conversation.Controls.Add(pmLog, 0, 1);
+
+            TableLayoutPanel inputRow = new TableLayoutPanel();
+            inputRow.Dock = DockStyle.Fill;
+            inputRow.Margin = Padding.Empty;
+            inputRow.ColumnCount = 2;
+            inputRow.RowCount = 1;
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
+            inputRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            conversation.Controls.Add(inputRow, 0, 2);
+            pmInput = new TextBox();
+            pmInput.MaxLength = 500;
+            pmInput.Dock = DockStyle.Fill;
+            pmInput.Margin = new Padding(0, 0, 8, 0);
+            inputRow.Controls.Add(pmInput, 0, 0);
+            Button send = new Button();
+            send.Text = "Отправить";
+            send.Dock = DockStyle.Fill;
+            send.Margin = Padding.Empty;
+            send.Click += new EventHandler(SendPmClicked);
+            inputRow.Controls.Add(send, 1, 0);
+            pmInput.KeyDown += new KeyEventHandler(PmInputKeyDown);
+        }
+
+        private void BuildProfileTab()
+        {
+            TabPage page = NewTab("Профиль");
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Margin = Padding.Empty;
+            layout.Padding = new Padding(12);
+            layout.ColumnCount = 1;
+            layout.RowCount = 6;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            page.Controls.Add(layout);
+
+            profileIdentity = new Label();
+            profileIdentity.AutoEllipsis = true;
+            profileIdentity.Dock = DockStyle.Fill;
+            profileIdentity.Margin = Padding.Empty;
+            layout.Controls.Add(profileIdentity, 0, 0);
+            Label statusLabel = new Label();
+            statusLabel.Text = "Статус (до 64 символов):";
+            statusLabel.TextAlign = ContentAlignment.BottomLeft;
+            statusLabel.Dock = DockStyle.Fill;
+            statusLabel.Margin = Padding.Empty;
+            layout.Controls.Add(statusLabel, 0, 1);
+            profileStatus = new TextBox();
+            profileStatus.MaxLength = 64;
+            profileStatus.Dock = DockStyle.Fill;
+            profileStatus.Margin = new Padding(0, 2, 0, 4);
+            layout.Controls.Add(profileStatus, 0, 2);
+            Label aboutLabel = new Label();
+            aboutLabel.Text = "О себе (до 300 символов):";
+            aboutLabel.TextAlign = ContentAlignment.BottomLeft;
+            aboutLabel.Dock = DockStyle.Fill;
+            aboutLabel.Margin = Padding.Empty;
+            layout.Controls.Add(aboutLabel, 0, 3);
+            profileAbout = new TextBox();
+            profileAbout.Multiline = true;
+            profileAbout.MaxLength = 300;
+            profileAbout.ScrollBars = ScrollBars.Vertical;
+            profileAbout.Dock = DockStyle.Fill;
+            profileAbout.Margin = new Padding(0, 2, 0, 6);
+            layout.Controls.Add(profileAbout, 0, 4);
+            Button save = new Button();
+            save.Text = "Сохранить профиль";
+            save.Dock = DockStyle.Left;
+            save.Width = 150;
+            save.Margin = Padding.Empty;
+            save.Click += new EventHandler(SaveProfileClicked);
+            layout.Controls.Add(save, 0, 5);
+        }
+
+        private void BuildThemeTab()
+        {
+            TabPage page = NewTab("Темы");
+            presetLabel = new Label();
+            presetLabel.Text = "Готовая палитра:";
+            presetLabel.SetBounds(16, 16, 120, 20);
+            page.Controls.Add(presetLabel);
+            presetBox = new ComboBox();
+            presetBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            presetBox.Items.AddRange(new object[] {
+                "Win98", "Розовая", "Matrix", "Кислотная", "Бардельный", "Frutiger Aero"
+            });
+            presetBox.SelectedIndex = 0;
+            presetBox.SetBounds(140, 13, 220, 24);
+            presetBox.SelectedIndexChanged += new EventHandler(PresetChanged);
+            page.Controls.Add(presetBox);
+
+            for (int i = 0; i < ThemeKeys.Length; i++)
+            {
+                Label label = new Label();
+                label.Text = ThemeLabels[i];
+                label.SetBounds(16, 54, 180, 20);
+                themeLabels[i] = label;
+                page.Controls.Add(label);
+                TextBox box = new TextBox();
+                box.MaxLength = 7;
+                box.SetBounds(16, 76, 100, 22);
+                box.TextChanged += new EventHandler(ThemeFieldChanged);
+                themeBoxes[i] = box;
+                page.Controls.Add(box);
+                Panel swatch = new Panel();
+                swatch.Name = "swatch_" + i;
+                swatch.BorderStyle = BorderStyle.FixedSingle;
+                swatch.SetBounds(124, 76, 32, 22);
+                themeSwatches[i] = swatch;
+                page.Controls.Add(swatch);
+            }
+
+            saveThemeButton = new Button();
+            saveThemeButton.Text = "Сохранить на сервере";
+            saveThemeButton.Click += new EventHandler(SaveThemeClicked);
+            page.Controls.Add(saveThemeButton);
+            resetThemeButton = new Button();
+            resetThemeButton.Text = "Сбросить";
+            resetThemeButton.Click += new EventHandler(ResetThemeClicked);
+            page.Controls.Add(resetThemeButton);
+            generateThemeButton = new Button();
+            generateThemeButton.Text = "Случайная палитра";
+            generateThemeButton.Click += new EventHandler(GenerateThemeClicked);
+            page.Controls.Add(generateThemeButton);
+            themeHint = new Label();
+            themeHint.Text = "Предпросмотр применяется к этому окну; сохранённая тема привязана к аккаунту.";
+            themeHint.AutoSize = false;
+            themeHint.AutoEllipsis = true;
+            page.Controls.Add(themeHint);
+            page.AutoScroll = true;
+            page.Resize += new EventHandler(ThemePageResized);
+            LayoutThemePage(page);
+        }
+
+        private void ThemePageResized(object sender, EventArgs e)
+        {
+            LayoutThemePage((TabPage)sender);
+        }
+
+        private void LayoutThemePage(TabPage page)
+        {
+            if (page == null || themeLabels[0] == null) return;
+            int width = Math.Max(280, page.ClientSize.Width);
+            int margin = 16;
+            bool twoColumns = width >= 850;
+            int columns = twoColumns ? 2 : 1;
+            int columnWidth = (width - margin * 2 - (columns - 1) * 20) / columns;
+            int rowHeight = 48;
+            int rows = twoColumns ? (ThemeKeys.Length + 1) / 2 : ThemeKeys.Length;
+
+            presetLabel.SetBounds(16, 16, 120, 20);
+            presetBox.SetBounds(140, 13, Math.Min(220, Math.Max(120, width - 156)), 24);
+            for (int i = 0; i < ThemeKeys.Length; i++)
+            {
+                int column = twoColumns ? i % 2 : 0;
+                int row = twoColumns ? i / 2 : i;
+                int x = margin + column * (columnWidth + 20);
+                int y = 54 + row * rowHeight;
+                themeLabels[i].SetBounds(x, y, columnWidth - 8, 20);
+                themeBoxes[i].SetBounds(x, y + 22, 100, 22);
+                themeSwatches[i].SetBounds(x + 108, y + 22, 32, 22);
+            }
+
+            int actionsTop = 54 + rows * rowHeight + 8;
+            int buttonGap = 8;
+            int saveWidth = Math.Min(156, width - margin * 2);
+            int resetWidth = 90;
+            int generateWidth = 142;
+            if (saveWidth + resetWidth + generateWidth + buttonGap * 2 <= width - margin * 2)
+            {
+                saveThemeButton.SetBounds(margin, actionsTop, saveWidth, 28);
+                resetThemeButton.SetBounds(margin + saveWidth + buttonGap, actionsTop, resetWidth, 28);
+                generateThemeButton.SetBounds(margin + saveWidth + buttonGap + resetWidth + buttonGap,
+                    actionsTop, generateWidth, 28);
+                themeHint.SetBounds(margin, actionsTop + 36, width - margin * 2, 36);
+                page.AutoScrollMinSize = new Size(0, actionsTop + 78);
+            }
+            else
+            {
+                saveThemeButton.SetBounds(margin, actionsTop, saveWidth, 28);
+                resetThemeButton.SetBounds(margin + saveWidth + buttonGap, actionsTop, resetWidth, 28);
+                generateThemeButton.SetBounds(margin, actionsTop + 36, generateWidth, 28);
+                themeHint.SetBounds(margin, actionsTop + 70, width - margin * 2, 40);
+                page.AutoScrollMinSize = new Size(0, actionsTop + 116);
+            }
+        }
+
+        private void AddListGroup(Control parent, string title, int x, int y, int width, int height, out ListBox list)
+        {
+            GroupBox group = new GroupBox();
+            group.Text = title;
+            group.SetBounds(x, y, width, height);
+            group.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            parent.Controls.Add(group);
+            list = new ListBox();
+            list.IntegralHeight = false;
+            list.SetBounds(10, 20, width - 22, height - 30);
+            list.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            group.Controls.Add(list);
+        }
+
+        private static RichTextBox NewChatLog()
+        {
+            RichTextBox log = new RichTextBox();
+            log.ReadOnly = true;
+            log.WordWrap = true;
+            log.DetectUrls = false;
+            log.BorderStyle = BorderStyle.Fixed3D;
+            log.BackColor = Color.White;
+            log.ForeColor = Color.FromArgb(32, 32, 32);
+            log.Font = new Font("Tahoma", 9);
+            return log;
+        }
+
+        private void LoadInitialData()
+        {
+            RunApi("GET", "/api/me", null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { HandleSessionError(result); return; }
+                profile = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
+                if (profile == null) { ShowStatus("Сервер вернул профиль в неожиданном формате."); return; }
+                username = JsonValue.String(profile, "username");
+                notificationsLabel.Text = "Пользователь: " + username;
+                LoadProfileFields();
+            });
+            RunApi("GET", "/api/messages", null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                chatMessages.Clear();
+                lastChatId = 0;
+                ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
+                if (messages == null) { ShowStatus("Сервер вернул список сообщений в неожиданном формате."); return; }
+                AddChatMessages(messages, true);
+                chatTimer.Start();
+            });
+            RunApi("GET", "/api/theme", null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                activeTheme = JsonValue.Object(JsonValue.Get(result.Data, "theme"));
+                if (activeTheme == null) { ShowStatus("Сервер вернул тему в неожиданном формате."); return; }
+                FillThemeFields(activeTheme);
+                ApplyTheme(activeTheme);
+            });
+            RefreshAccountData(null, EventArgs.Empty);
+        }
+
+        private void RunApi(string method, string path, object body, string sessionToken, ApiCallback callback)
+        {
+            string url = serverUrl;
+            int requestSessionVersion = sessionVersion;
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                ApiResult result = new ApiClient(url, sessionToken).Request(method, path, body);
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (!IsDisposed && requestSessionVersion == sessionVersion)
+                        {
+                            if (sessionToken.Length > 0 && path != "/api/logout" && IsAuthError(result))
+                                HandleSessionError(result);
+                            else
+                                callback(result);
+                        }
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private void PollChat(object sender, EventArgs e)
+        {
+            if (chatBusy || token.Length == 0) return;
+            chatBusy = true;
+            RunApi("GET", "/api/messages?since=" + lastChatId, null, token, delegate(ApiResult result)
+            {
+                chatBusy = false;
+                if (result.Ok)
+                {
+                    ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
+                    if (messages == null) ShowStatus("Сервер вернул список сообщений в неожиданном формате.");
+                    else AddChatMessages(messages, false);
+                }
+                else if (IsAuthError(result)) HandleSessionError(result);
+                else ShowStatus(result.Error);
+            });
+        }
+
+        private void AddChatMessages(ArrayListCompat messages, bool replace)
+        {
+            if (replace)
+            {
+                chatMessages.Clear();
+                lastChatId = 0;
+                replyTo = null;
+                if (replyLabel != null) replyLabel.Text = "Правый щелчок по сообщению — ответ";
+            }
+            int firstNewMessage = chatMessages.Count;
+            for (int i = 0; i < messages.Count; i++)
+            {
+                Dictionary<string, object> message = JsonValue.Object(messages[i]);
+                if (message == null) continue;
+                long id = LongValue(JsonValue.Get(message, "id"));
+                if (id <= lastChatId) continue;
+                chatMessages.Add(message);
+                lastChatId = id;
+            }
+            if (replace) RenderChat(0, true);
+            else if (chatMessages.Count > firstNewMessage) RenderChat(firstNewMessage, false);
+        }
+
+        private void RenderChat(int firstMessage, bool clear)
+        {
+            if (chatLog == null) return;
+            chatLog.SuspendLayout();
+            if (clear)
+            {
+                chatLog.Clear();
+                chatMessageStarts.Clear();
+                chatMessageEnds.Clear();
+            }
+            for (int i = firstMessage; i < chatMessages.Count; i++)
+            {
+                Dictionary<string, object> message = chatMessages[i];
+                chatMessageStarts.Add(chatLog.TextLength);
+                string date = JsonValue.String(message, "created_at");
+                string time = date.Length >= 16 ? date.Substring(11, 5) : "--:--";
+                AppendChatText(chatLog, "[" + time + "] ",
+                    IsAeroTheme() ? Color.FromArgb(128, 215, 238) : Color.Gray);
+                AppendChatText(chatLog, "<" + JsonValue.String(message, "username") + "> ",
+                    ReadThemeColor("chat_user", Color.FromArgb(0, 51, 153)));
+                object reply = JsonValue.Get(message, "reply_to");
+                AppendChatContent(chatLog, OneLine(JsonValue.String(message, "content")),
+                    ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+                if (reply != null)
+                {
+                    string preview = TrimPreview(OneLine(JsonValue.String(reply, "content")), 64);
+                    AppendChatText(chatLog, " (ответ <" + JsonValue.String(reply, "username") + ">: " +
+                        preview + ")", IsAeroTheme() ? Color.FromArgb(164, 220, 239) : Color.Gray);
+                }
+                AppendChatText(chatLog, Environment.NewLine, ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+                chatMessageEnds.Add(chatLog.TextLength);
+            }
+            chatLog.SelectionStart = chatLog.TextLength;
+            chatLog.ScrollToCaret();
+            chatLog.ResumeLayout();
+        }
+
+        private static void AppendChatText(RichTextBox box, string text, Color color)
+        {
+            box.SelectionStart = box.TextLength;
+            box.SelectionLength = 0;
+            box.SelectionColor = color;
+            box.AppendText(text);
+        }
+
+        private void AppendChatContent(RichTextBox box, string text, Color textColor)
+        {
+            MatchCollection matches = Regex.Matches(text, @"https?://[^\s<>()]+", RegexOptions.IgnoreCase);
+            int position = 0;
+            for (int i = 0; i < matches.Count; i++)
+            {
+                Match match = matches[i];
+                int linkLength = match.Length;
+                while (linkLength > 0 && ".,!?;:".IndexOf(match.Value[linkLength - 1]) >= 0)
+                    linkLength--;
+                if (linkLength == 0) continue;
+
+                if (match.Index > position)
+                    AppendChatText(box, text.Substring(position, match.Index - position), textColor);
+
+                box.SelectionStart = box.TextLength;
+                box.SelectionLength = 0;
+                box.SelectionColor = ThemeChatLinkColor();
+                box.SelectionFont = new Font(box.Font, FontStyle.Underline);
+                box.AppendText(match.Value.Substring(0, linkLength));
+                box.SelectionFont = box.Font;
+
+                position = match.Index + linkLength;
+                if (linkLength < match.Length)
+                {
+                    AppendChatText(box, match.Value.Substring(linkLength), textColor);
+                    position = match.Index + match.Length;
+                }
+            }
+            if (position < text.Length)
+                AppendChatText(box, text.Substring(position), textColor);
+        }
+
+        private void ChatLogMouseUp(object sender, MouseEventArgs e)
+        {
+            RichTextBox log = sender as RichTextBox;
+            if (log == null) return;
+            if (e.Button == MouseButtons.Left && (Control.ModifierKeys & Keys.Control) != 0)
+            {
+                string link = LinkAtPosition(log, e.Location);
+                if (link != null) OpenChatLink(link);
+                return;
+            }
+            if (log != chatLog || e.Button != MouseButtons.Right) return;
+            int character = chatLog.GetCharIndexFromPosition(e.Location);
+            contextChatMessageId = 0;
+            for (int i = 0; i < chatMessageStarts.Count; i++)
+            {
+                if (character >= chatMessageStarts[i] && character < chatMessageEnds[i])
+                {
+                    contextChatMessageId = LongValue(JsonValue.Get(chatMessages[i], "id"));
+                    return;
+                }
+            }
+        }
+
+        private void ChatLogMouseMove(object sender, MouseEventArgs e)
+        {
+            RichTextBox log = sender as RichTextBox;
+            if (log != null) UpdateChatCursor(log, e.Location);
+        }
+
+        private void ChatLogKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.ControlKey)
+            {
+                RichTextBox log = sender as RichTextBox;
+                if (log != null) UpdateChatCursor(log, log.PointToClient(Cursor.Position));
+            }
+        }
+
+        private void ChatLogKeyUp(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.ControlKey)
+            {
+                RichTextBox log = sender as RichTextBox;
+                if (log != null) UpdateChatCursor(log, log.PointToClient(Cursor.Position));
+            }
+        }
+
+        private void ChatLogMouseLeave(object sender, EventArgs e)
+        {
+            RichTextBox log = sender as RichTextBox;
+            if (log != null) RestoreChatTextCursor(log);
+        }
+
+        private void UpdateChatCursor(RichTextBox log, Point location)
+        {
+            bool controlPressed = (Control.ModifierKeys & Keys.Control) != 0;
+            bool isLink = LinkAtPosition(log, location) != null;
+            if (controlPressed && isLink)
+                log.Cursor = Cursors.Hand;
+            else
+                RestoreChatTextCursor(log);
+        }
+
+        private static void RestoreChatTextCursor(RichTextBox log)
+        {
+            if (log.Cursor == Cursors.Hand) log.Cursor = Cursors.IBeam;
+        }
+
+        private void ChatContextMenuPopup(object sender, EventArgs e)
+        {
+            replyToMessageMenuItem.Enabled = FindChatMessage(contextChatMessageId) != null;
+            copyChatSelectionMenuItem.Enabled = chatLog.SelectionLength > 0;
+        }
+
+        private void ReplyToContextMessageClicked(object sender, EventArgs e)
+        {
+            replyTo = FindChatMessage(contextChatMessageId);
+            if (replyTo == null) return;
+            replyLabel.Text = "Ответ на <" + JsonValue.String(replyTo, "username") + ">: " +
+                TrimPreview(OneLine(JsonValue.String(replyTo, "content")), 68);
+            chatInput.Focus();
+        }
+
+        private void CopyChatSelectionClicked(object sender, EventArgs e)
+        {
+            if (chatLog.SelectionLength > 0) chatLog.Copy();
+        }
+
+        private static string LinkAtPosition(RichTextBox log, Point location)
+        {
+            int character = log.GetCharIndexFromPosition(location);
+            MatchCollection matches = Regex.Matches(log.Text, @"https?://[^\s<>()]+", RegexOptions.IgnoreCase);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                Match match = matches[i];
+                int linkLength = match.Length;
+                while (linkLength > 0 && ".,!?;:".IndexOf(match.Value[linkLength - 1]) >= 0)
+                    linkLength--;
+                if (character >= match.Index && character < match.Index + linkLength)
+                    return match.Value.Substring(0, linkLength);
+            }
+            return null;
+        }
+
+        private void OpenChatLink(string address)
+        {
+            Uri link;
+            if (!Uri.TryCreate(address, UriKind.Absolute, out link) ||
+                (link.Scheme != Uri.UriSchemeHttp && link.Scheme != Uri.UriSchemeHttps))
+            {
+                ShowStatus("Можно открывать только ссылки HTTP и HTTPS.");
+                return;
+            }
+
+            try
+            {
+                ProcessStartInfo startInfo = new ProcessStartInfo(link.AbsoluteUri);
+                startInfo.UseShellExecute = true;
+                Process.Start(startInfo);
+            }
+            catch (Win32Exception exception) { ShowStatus("Не удалось открыть ссылку: " + exception.Message); }
+            catch (InvalidOperationException exception) { ShowStatus("Не удалось открыть ссылку: " + exception.Message); }
+            catch (SecurityException exception) { ShowStatus("Windows запретила открыть ссылку: " + exception.Message); }
+        }
+
+        private Dictionary<string, object> FindChatMessage(long id)
+        {
+            for (int i = 0; i < chatMessages.Count; i++)
+                if (LongValue(JsonValue.Get(chatMessages[i], "id")) == id) return chatMessages[i];
+            return null;
+        }
+
+        private void ClearReplyClicked(object sender, EventArgs e)
+        {
+            replyTo = null;
+            replyLabel.Text = "Правый щелчок по сообщению — ответ";
+        }
+
+        private void ChatInputKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter && !e.Shift)
+            {
+                e.SuppressKeyPress = true;
+                SendChatClicked(sender, EventArgs.Empty);
+            }
+        }
+
+        private void SendChatClicked(object sender, EventArgs e)
+        {
+            if (chatSendBusy) return;
+            string content = chatInput.Text.Trim();
+            if (content.Length == 0) { ShowStatus("Введите сообщение."); return; }
+            chatSendBusy = true;
+            chatInput.Enabled = false;
+            Dictionary<string, object> body = MakeObject();
+            body["content"] = content;
+            if (replyTo != null) body["reply_to_id"] = LongValue(JsonValue.Get(replyTo, "id"));
+            RunApi("POST", "/api/messages", body, token, delegate(ApiResult result)
+            {
+                chatSendBusy = false;
+                chatInput.Enabled = true;
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                chatInput.Clear();
+                replyTo = null;
+                replyLabel.Text = "Правый щелчок по сообщению — ответ";
+                Dictionary<string, object> message = JsonValue.Object(JsonValue.Get(result.Data, "message"));
+                if (message == null) { ShowStatus("Сервер не вернул отправленное сообщение."); return; }
+                ArrayList list = new ArrayList();
+                list.Add(message);
+                AddChatMessages(new ArrayListCompat(list), false);
+                chatInput.Focus();
+            });
+        }
+
+        private void RefreshAccountData(object sender, EventArgs e)
+        {
+            if (refreshBusy || token.Length == 0) return;
+            refreshBusy = true;
+            RunApi("GET", "/api/friends", null, token, delegate(ApiResult friendsResult)
+            {
+                if (friendsResult.Ok)
+                {
+                    ArrayListCompat friends = JsonValue.Array(JsonValue.Get(friendsResult.Data, "friends"));
+                    if (friends == null) ShowStatus("Сервер вернул список друзей в неожиданном формате.");
+                    else FillFriends(friends);
+                }
+                else if (IsAuthError(friendsResult)) HandleSessionError(friendsResult);
+                else ShowStatus(friendsResult.Error);
+                RunApi("GET", "/api/friend-requests", null, token, delegate(ApiResult requestsResult)
+                {
+                    if (requestsResult.Ok)
+                    {
+                        ArrayListCompat incoming = JsonValue.Array(JsonValue.Get(requestsResult.Data, "incoming"));
+                        ArrayListCompat outgoing = JsonValue.Array(JsonValue.Get(requestsResult.Data, "outgoing"));
+                        if (incoming == null || outgoing == null)
+                            ShowStatus("Сервер вернул заявки в неожиданном формате.");
+                        else
+                        {
+                            FillRequests(incomingList, incoming);
+                            FillRequests(outgoingList, outgoing);
+                        }
+                    }
+                    else if (IsAuthError(requestsResult)) HandleSessionError(requestsResult);
+                    else ShowStatus(requestsResult.Error);
+                    RunApi("GET", "/api/notifications", null, token, delegate(ApiResult notificationResult)
+                    {
+                        refreshBusy = false;
+                        if (notificationResult.Ok)
+                            notificationsLabel.Text = username + " · заявки: " +
+                                JsonValue.String(notificationResult.Data, "incoming_requests") +
+                                " · непрочитанные ЛС: " + JsonValue.String(notificationResult.Data, "unread_pm");
+                        else if (IsAuthError(notificationResult)) HandleSessionError(notificationResult);
+                        else ShowStatus(notificationResult.Error);
+                    });
+                });
+            });
+        }
+
+        private void FillFriends(ArrayListCompat values)
+        {
+            int oldSelectedId = SelectedFriendId(pmFriendsList);
+            updatingFriends = true;
+            friendsList.Items.Clear();
+            pmFriendsList.Items.Clear();
+            for (int i = 0; i < values.Count; i++)
+            {
+                Dictionary<string, object> data = JsonValue.Object(values[i]);
+                if (data == null) continue;
+                FriendItem friend = new FriendItem(data);
+                friendsList.Items.Add(friend);
+                pmFriendsList.Items.Add(friend);
+                if (friend.Id == oldSelectedId) pmFriendsList.SelectedItem = friend;
+            }
+            updatingFriends = false;
+            if (oldSelectedId != SelectedFriendId(pmFriendsList))
+                PmFriendSelected(pmFriendsList, EventArgs.Empty);
+        }
+
+        private void FillRequests(ListBox list, ArrayListCompat values)
+        {
+            if (list == null) return;
+            list.Items.Clear();
+            for (int i = 0; i < values.Count; i++)
+            {
+                Dictionary<string, object> data = JsonValue.Object(values[i]);
+                if (data != null) list.Items.Add(new RequestItem(data));
+            }
+        }
+
+        private void SearchPinClicked(object sender, EventArgs e)
+        {
+            string pin = Regex.Replace(pinBox.Text, "[^0-9]", "");
+            if (pin.Length != 8) { searchResult.Text = "Введите PIN из 8 цифр."; return; }
+            foundPin = pin;
+            searchResult.Text = "Поиск...";
+            searchAction.Visible = false;
+            RunApi("GET", "/api/profile/pin/" + pin, null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok)
+                {
+                    foundProfile = null;
+                    searchResult.Text = result.Error;
+                    return;
+                }
+                foundProfile = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
+                if (foundProfile == null) { searchResult.Text = "Сервер вернул профиль в неожиданном формате."; return; }
+                DisplayFoundProfile();
+            });
+        }
+
+        private void DisplayFoundProfile()
+        {
+            if (foundProfile == null) return;
+            searchResult.Text = JsonValue.String(foundProfile, "username") +
+                " · PIN " + (JsonValue.Bool(foundProfile, "is_self") ? JsonValue.String(foundProfile, "pin") : "********") +
+                Environment.NewLine + "Статус: " + JsonValue.String(foundProfile, "status") +
+                Environment.NewLine + "Онлайн: " + (JsonValue.Bool(foundProfile, "online") ? "да" : "нет") +
+                Environment.NewLine + JsonValue.String(foundProfile, "about");
+            if (JsonValue.Bool(foundProfile, "is_self"))
+            {
+                searchAction.Visible = false;
+                return;
+            }
+            searchAction.Visible = true;
+            if (JsonValue.Bool(foundProfile, "is_friend")) searchAction.Text = "Удалить из друзей";
+            else if (JsonValue.Bool(foundProfile, "request_received")) searchAction.Text = "Принять заявку";
+            else if (JsonValue.Bool(foundProfile, "request_sent")) searchAction.Text = "Отменить заявку";
+            else searchAction.Text = "Отправить заявку";
+        }
+
+        private void SearchActionClicked(object sender, EventArgs e)
+        {
+            if (foundProfile == null) return;
+            string path = "/api/friends";
+            string method = "POST";
+            Dictionary<string, object> body = MakeObject();
+            body["pin"] = foundPin;
+            if (JsonValue.Bool(foundProfile, "is_friend"))
+            {
+                method = "DELETE";
+                path += "/" + JsonValue.String(foundProfile, "id");
+                body = null;
+            }
+            else if (JsonValue.Bool(foundProfile, "request_received"))
+            {
+                path = "/api/friend-requests/" + JsonValue.String(foundProfile, "request_id") + "/accept";
+                body = MakeObject();
+            }
+            else if (JsonValue.Bool(foundProfile, "request_sent"))
+            {
+                CancelOutgoingRequest(JsonValue.Int(foundProfile, "id"));
+                return;
+            }
+            RunApi(method, path, body, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                SearchPinClicked(null, EventArgs.Empty);
+                RefreshAccountData(null, EventArgs.Empty);
+            });
+        }
+
+        private void AcceptRequestClicked(object sender, EventArgs e)
+        {
+            RequestItem item = incomingList.SelectedItem as RequestItem;
+            if (item != null) CompleteRequest(item.Id, true);
+        }
+
+        private void DeclineRequestClicked(object sender, EventArgs e)
+        {
+            RequestItem item = incomingList.SelectedItem as RequestItem;
+            if (item != null) CompleteRequest(item.Id, false);
+        }
+
+        private void CancelRequestClicked(object sender, EventArgs e)
+        {
+            RequestItem item = outgoingList.SelectedItem as RequestItem;
+            if (item != null) CompleteRequest(item.Id, false);
+        }
+
+        private void CompleteRequest(int requestId, bool accept)
+        {
+            string suffix = accept ? "/accept" : "/decline";
+            RunApi("POST", "/api/friend-requests/" + requestId + suffix, MakeObject(), token, delegate(ApiResult result)
+            {
+                if (!result.Ok) ShowStatus(result.Error);
+                else RefreshAccountData(null, EventArgs.Empty);
+            });
+        }
+
+        private void CancelOutgoingRequest(int friendId)
+        {
+            RunApi("GET", "/api/friend-requests", null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                ArrayListCompat values = JsonValue.Array(JsonValue.Get(result.Data, "outgoing"));
+                if (values == null) { ShowStatus("Сервер вернул список заявок в неожиданном формате."); return; }
+                for (int i = 0; i < values.Count; i++)
+                {
+                    Dictionary<string, object> item = JsonValue.Object(values[i]);
+                    if (item != null && JsonValue.Int(item, "user_id") == friendId)
+                    {
+                        CompleteRequest(JsonValue.Int(item, "id"), false);
+                        return;
+                    }
+                }
+                ShowStatus("Исходящая заявка не найдена.");
+            });
+        }
+
+        private void RemoveFriendClicked(object sender, EventArgs e)
+        {
+            FriendItem friend = friendsList.SelectedItem as FriendItem;
+            if (friend == null) { ShowStatus("Выберите друга."); return; }
+            if (MessageBox.Show(this, "Удалить " + friend.Name + " из друзей?", "Друзья",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            RunApi("DELETE", "/api/friends/" + friend.Id, null, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) ShowStatus(result.Error);
+                else RefreshAccountData(null, EventArgs.Empty);
+            });
+        }
+
+        private void PmFriendSelected(object sender, EventArgs e)
+        {
+            if (updatingFriends) return;
+            FriendItem selected = pmFriendsList.SelectedItem as FriendItem;
+            if (selected == null)
+            {
+                pmUserId = 0;
+                pmTitle.Text = "Выберите друга слева";
+                pmLog.Clear();
+                pmTimer.Stop();
+                return;
+            }
+            pmUserId = selected.Id;
+            pmUsername = selected.Name;
+            pmTitle.Text = "Личные сообщения: " + pmUsername;
+            pmMessages.Clear();
+            lastPmId = 0;
+            pmLog.Clear();
+            pmTimer.Stop();
+            LoadPrivateMessages(true);
+            pmTimer.Start();
+        }
+
+        private void PollPrivateMessages(object sender, EventArgs e)
+        {
+            if (!pmBusy && pmUserId > 0) LoadPrivateMessages(false);
+        }
+
+        private void LoadPrivateMessages(bool replace)
+        {
+            if (pmBusy || pmUserId <= 0) return;
+            pmBusy = true;
+            int selectedUser = pmUserId;
+            string path = "/api/pm/" + selectedUser;
+            if (!replace && lastPmId > 0) path += "?since=" + lastPmId;
+            RunApi("GET", path, null, token, delegate(ApiResult result)
+            {
+                pmBusy = false;
+                if (selectedUser != pmUserId)
+                {
+                    if (pmUserId > 0) LoadPrivateMessages(true);
+                    return;
+                }
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
+                if (messages == null) { ShowStatus("Сервер вернул список личных сообщений в неожиданном формате."); return; }
+                if (replace) { pmMessages.Clear(); lastPmId = 0; }
+                for (int i = 0; i < messages.Count; i++)
+                {
+                    Dictionary<string, object> message = JsonValue.Object(messages[i]);
+                    if (message == null) continue;
+                    long id = LongValue(JsonValue.Get(message, "id"));
+                    if (id <= lastPmId) continue;
+                    pmMessages.Add(message);
+                    lastPmId = id;
+                }
+                RenderPrivateMessages();
+            });
+        }
+
+        private void RenderPrivateMessages()
+        {
+            pmLog.Clear();
+            for (int i = 0; i < pmMessages.Count; i++)
+            {
+                Dictionary<string, object> message = pmMessages[i];
+                string date = JsonValue.String(message, "created_at");
+                string time = date.Length >= 16 ? date.Substring(11, 5) : "--:--";
+                bool mine = JsonValue.Int(message, "from_user_id") == JsonValue.Int(profile, "id");
+                AppendChatText(pmLog, "[" + time + "] ",
+                    IsAeroTheme() ? Color.FromArgb(128, 215, 238) : Color.Gray);
+                AppendChatText(pmLog, mine ? "<Я> " : "<" + JsonValue.String(message, "from_username") + "> ",
+                    mine ? Color.FromArgb(0, 51, 153) : ReadThemeColor("chat_user", Color.FromArgb(0, 51, 153)));
+                AppendChatContent(pmLog, OneLine(JsonValue.String(message, "content")),
+                    ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+                AppendChatText(pmLog, Environment.NewLine,
+                    ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+            }
+            pmLog.SelectionStart = pmLog.TextLength;
+            pmLog.ScrollToCaret();
+        }
+
+        private void PmInputKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter && !e.Shift)
+            {
+                e.SuppressKeyPress = true;
+                SendPmClicked(sender, EventArgs.Empty);
+            }
+        }
+
+        private void SendPmClicked(object sender, EventArgs e)
+        {
+            if (pmSendBusy) return;
+            if (pmUserId <= 0) { ShowStatus("Сначала выберите друга."); return; }
+            string content = pmInput.Text.Trim();
+            if (content.Length == 0) { ShowStatus("Введите сообщение."); return; }
+            int recipientId = pmUserId;
+            pmSendBusy = true;
+            pmInput.Enabled = false;
+            Dictionary<string, object> body = MakeObject();
+            body["to_user_id"] = recipientId;
+            body["content"] = content;
+            RunApi("POST", "/api/pm", body, token, delegate(ApiResult result)
+            {
+                pmSendBusy = false;
+                pmInput.Enabled = true;
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                if (pmUserId == recipientId)
+                {
+                    pmInput.Clear();
+                    LoadPrivateMessages(false);
+                    pmInput.Focus();
+                }
+            });
+        }
+
+        private void LoadProfileFields()
+        {
+            profileIdentity.Text = "Аккаунт: " + JsonValue.String(profile, "username") +
+                "    PIN для добавления в друзья: " + JsonValue.String(profile, "pin");
+            profileStatus.Text = JsonValue.String(profile, "status");
+            profileAbout.Text = JsonValue.String(profile, "about");
+        }
+
+        private void SaveProfileClicked(object sender, EventArgs e)
+        {
+            Dictionary<string, object> body = MakeObject();
+            body["status"] = profileStatus.Text;
+            body["about"] = profileAbout.Text;
+            RunApi("PUT", "/api/profile", body, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                profile = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
+                if (profile == null) { ShowStatus("Сервер не вернул обновлённый профиль."); return; }
+                LoadProfileFields();
+                ShowStatus("Профиль сохранён.");
+            });
+        }
+
+        private void PresetChanged(object sender, EventArgs e)
+        {
+            int index = presetBox.SelectedIndex;
+            if (index < 0) return;
+            FillThemeFields(Preset(index));
+            ApplyTheme(Preset(index));
+        }
+
+        private void ThemeFieldChanged(object sender, EventArgs e)
+        {
+            if (themeBoxes[0] == null) return;
+            Dictionary<string, object> theme;
+            if (TryReadTheme(out theme)) ApplyTheme(theme);
+        }
+
+        private bool TryReadTheme(out Dictionary<string, object> theme)
+        {
+            theme = MakeObject();
+            for (int i = 0; i < ThemeKeys.Length; i++)
+            {
+                string value = themeBoxes[i].Text.Trim();
+                if (!Regex.IsMatch(value, "^#[0-9a-fA-F]{6}$")) return false;
+                theme[ThemeKeys[i]] = value.ToLowerInvariant();
+            }
+            return true;
+        }
+
+        private void FillThemeFields(Dictionary<string, object> theme)
+        {
+            for (int i = 0; i < ThemeKeys.Length; i++)
+                themeBoxes[i].Text = JsonValue.String(theme, ThemeKeys[i]);
+        }
+
+        private void SaveThemeClicked(object sender, EventArgs e)
+        {
+            Dictionary<string, object> theme;
+            if (!TryReadTheme(out theme)) { ShowStatus("Цвета должны иметь формат #RRGGBB."); return; }
+            RunApi("PUT", "/api/theme", theme, token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                activeTheme = JsonValue.Object(JsonValue.Get(result.Data, "theme"));
+                if (activeTheme == null) { ShowStatus("Сервер не вернул сохранённую тему."); return; }
+                FillThemeFields(activeTheme);
+                ApplyTheme(activeTheme);
+                ShowStatus("Тема сохранена в аккаунте.");
+            });
+        }
+
+        private void ResetThemeClicked(object sender, EventArgs e)
+        {
+            RunApi("POST", "/api/theme/reset", MakeObject(), token, delegate(ApiResult result)
+            {
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                activeTheme = JsonValue.Object(JsonValue.Get(result.Data, "theme"));
+                if (activeTheme == null) { ShowStatus("Сервер не вернул сброшенную тему."); return; }
+                FillThemeFields(activeTheme);
+                ApplyTheme(activeTheme);
+                ShowStatus("Установлена классическая тема.");
+            });
+        }
+
+        private void GenerateThemeClicked(object sender, EventArgs e)
+        {
+            Dictionary<string, object> theme = MakeObject();
+            for (int i = 0; i < ThemeKeys.Length; i++)
+                theme[ThemeKeys[i]] = String.Format("#{0:X6}", random.Next(0x1000000)).ToLowerInvariant();
+            FillThemeFields(theme);
+            ApplyTheme(theme);
+        }
+
+        private void ApplyTheme(Dictionary<string, object> theme)
+        {
+            activeTheme = theme;
+            BackColor = ReadThemeColor("body_bg", SystemColors.Control);
+            if (tabs == null) return;
+            tabs.BackColor = ReadThemeColor("body_bg", SystemColors.Control);
+            foreach (TabPage page in tabs.TabPages) page.BackColor = ReadThemeColor("body_bg", SystemColors.Control);
+            ApplyThemeToControls(this);
+            LayoutWorkspaceHeader();
+            if (chatLog != null)
+            {
+                chatLog.BackColor = IsAeroTheme()
+                    ? Color.FromArgb(0, 71, 106)
+                    : ReadThemeColor("chat_bg", Color.White);
+                chatLog.ForeColor = ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32));
+                chatLog.Font = IsAeroTheme()
+                    ? new Font("Courier New", 9)
+                    : new Font("Tahoma", 9);
+                RenderChat(0, true);
+            }
+            if (pmLog != null)
+            {
+                pmLog.BackColor = IsAeroTheme()
+                    ? Color.FromArgb(0, 71, 106)
+                    : ReadThemeColor("chat_bg", Color.White);
+                pmLog.ForeColor = ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32));
+                pmLog.Font = IsAeroTheme()
+                    ? new Font("Courier New", 9)
+                    : new Font("Tahoma", 9);
+                RenderPrivateMessages();
+            }
+            for (int i = 0; i < themeBoxes.Length; i++)
+            {
+                Control[] controls = tabs.Controls.Find("swatch_" + i, true);
+                if (controls.Length > 0)
+                    controls[0].BackColor = ReadThemeColor(ThemeKeys[i], SystemColors.Control);
+            }
+        }
+
+        private void ApplyThemeToControls(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                child.Paint -= new PaintEventHandler(PaintAeroBackground);
+                Color[] headerGradient;
+                bool paintHeaderGradient = child == workspaceHeader &&
+                    TryGetHeaderGradient(out headerGradient);
+                if (paintHeaderGradient)
+                    child.Paint += new PaintEventHandler(PaintAeroBackground);
+                if (child is TabControl || child is TabPage)
+                {
+                    if (child is TabPage) child.BackColor = ReadThemeColor("body_bg", SystemColors.Control);
+                    ApplyThemeToControls(child);
+                    continue;
+                }
+                bool inputControl = child is TextBox || child is ListBox || child is ComboBox;
+                child.BackColor = inputControl
+                    ? ThemeInputBackColor()
+                    : ReadThemeColor("panel_bg", SystemColors.Control);
+                if (inputControl) child.ForeColor = ThemeInputForeColor();
+                if (child is Label || child is GroupBox)
+                    child.ForeColor = ThemeLabelForeColor();
+                if (child is Button)
+                {
+                    child.BackColor = ReadThemeColor("nav_bg", SystemColors.Control);
+                    child.ForeColor = ThemeButtonForeColor();
+                }
+                if (child.HasChildren) ApplyThemeToControls(child);
+            }
+            if (notificationsLabel != null && notificationsLabel.Parent != null)
+            {
+                notificationsLabel.Parent.BackColor = ReadThemeColor("header_bg", Color.Navy);
+                notificationsLabel.ForeColor = ReadThemeColor("header_subtitle", Color.White);
+                if (brandLabel != null)
+                    brandLabel.ForeColor = ReadThemeColor("header_title", Color.White);
+                notificationsLabel.BackColor = Color.Transparent;
+                if (brandLabel != null) brandLabel.BackColor = Color.Transparent;
+                if (IsAeroTheme())
+                {
+                    logoutButton.BackColor = Color.FromArgb(0, 83, 158);
+                    logoutButton.ForeColor = Color.White;
+                    logoutButton.FlatStyle = FlatStyle.Popup;
+                }
+                else
+                {
+                    logoutButton.FlatStyle = FlatStyle.Standard;
+                }
+            }
+        }
+
+        private bool IsAeroTheme()
+        {
+            return ReadThemeColor("header_bg", Color.Empty) == Color.FromArgb(0, 50, 219) &&
+                ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(189, 234, 242) &&
+                ReadThemeColor("user_badge_bg", Color.Empty) == Color.FromArgb(59, 141, 36);
+        }
+
+        private bool IsMatrixTheme()
+        {
+            return ReadThemeColor("header_bg", Color.Empty) == Color.FromArgb(0, 17, 0) &&
+                ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(10, 10, 10) &&
+                ReadThemeColor("user_badge_bg", Color.Empty) == Color.FromArgb(0, 51, 0);
+        }
+
+        private bool IsBordelloTheme()
+        {
+            return ReadThemeColor("header_bg", Color.Empty) == Color.FromArgb(92, 0, 17) &&
+                ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(139, 69, 87) &&
+                ReadThemeColor("user_badge_bg", Color.Empty) == Color.FromArgb(114, 47, 55);
+        }
+
+        private Color ThemeInputBackColor()
+        {
+            if (IsMatrixTheme()) return Color.FromArgb(12, 18, 12);
+            if (IsBordelloTheme()) return Color.FromArgb(58, 24, 33);
+            if (IsAeroTheme()) return Color.FromArgb(222, 244, 238);
+            if (ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(255, 192, 203))
+                return Color.FromArgb(255, 239, 245);
+            if (ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(204, 204, 255))
+                return Color.FromArgb(242, 240, 255);
+            return Color.White;
+        }
+
+        private Color ThemeInputForeColor()
+        {
+            if (IsMatrixTheme()) return Color.FromArgb(0, 255, 0);
+            if (IsBordelloTheme()) return Color.FromArgb(255, 228, 220);
+            if (IsAeroTheme()) return Color.FromArgb(0, 59, 67);
+            if (ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(255, 192, 203))
+                return Color.FromArgb(74, 0, 40);
+            if (ReadThemeColor("body_bg", Color.Empty) == Color.FromArgb(204, 204, 255))
+                return Color.FromArgb(34, 0, 68);
+            return Color.Black;
+        }
+
+        private Color ThemeLabelForeColor()
+        {
+            if (IsMatrixTheme()) return Color.FromArgb(0, 255, 0);
+            if (IsBordelloTheme()) return Color.FromArgb(74, 0, 16);
+            return ReadThemeColor("win_title_bg", Color.Navy);
+        }
+
+        private Color ThemeButtonForeColor()
+        {
+            if (IsBordelloTheme()) return Color.FromArgb(255, 215, 0);
+            return ReadThemeColor("link_color", Color.Navy);
+        }
+
+        private Color ThemeChatLinkColor()
+        {
+            if (IsMatrixTheme()) return Color.FromArgb(0, 255, 0);
+            if (IsBordelloTheme()) return Color.FromArgb(255, 215, 0);
+            if (IsAeroTheme()) return Color.FromArgb(180, 255, 100);
+            Color body = ReadThemeColor("body_bg", Color.Empty);
+            if (body == Color.FromArgb(255, 192, 203)) return Color.FromArgb(255, 105, 180);
+            if (body == Color.FromArgb(204, 204, 255)) return Color.FromArgb(255, 0, 255);
+            return ReadThemeColor("link_color", Color.Navy);
+        }
+
+        private bool TryGetHeaderGradient(out Color[] colors)
+        {
+            Color header = ReadThemeColor("header_bg", Color.Empty);
+            Color body = ReadThemeColor("body_bg", Color.Empty);
+            Color badge = ReadThemeColor("user_badge_bg", Color.Empty);
+            if (IsAeroTheme())
+            {
+                colors = new Color[] {
+                    Color.FromArgb(114, 221, 255),
+                    Color.FromArgb(23, 101, 232),
+                    Color.FromArgb(0, 50, 219)
+                };
+                return true;
+            }
+            if (header == Color.FromArgb(255, 105, 180) &&
+                body == Color.FromArgb(255, 192, 203) &&
+                badge == Color.FromArgb(199, 21, 133))
+            {
+                colors = new Color[] {
+                    Color.FromArgb(255, 154, 208),
+                    Color.FromArgb(255, 105, 180),
+                    Color.FromArgb(199, 21, 133)
+                };
+                return true;
+            }
+            if (header == Color.FromArgb(102, 0, 204) &&
+                body == Color.FromArgb(204, 204, 255) &&
+                badge == Color.FromArgb(102, 0, 204))
+            {
+                colors = new Color[] {
+                    Color.FromArgb(187, 102, 255),
+                    Color.FromArgb(153, 0, 255),
+                    Color.FromArgb(102, 0, 204)
+                };
+                return true;
+            }
+            if (header == Color.FromArgb(92, 0, 17) &&
+                body == Color.FromArgb(139, 69, 87) &&
+                badge == Color.FromArgb(114, 47, 55))
+            {
+                colors = new Color[] {
+                    Color.FromArgb(155, 48, 75),
+                    Color.FromArgb(114, 32, 51),
+                    Color.FromArgb(74, 0, 16)
+                };
+                return true;
+            }
+            colors = null;
+            return false;
+        }
+
+        private void PaintAeroBackground(object sender, PaintEventArgs e)
+        {
+            Control control = (Control)sender;
+            if (control != workspaceHeader) return;
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+
+            Color[] colors;
+            if (!TryGetHeaderGradient(out colors)) return;
+            float[] positions = new float[] { 0f, 0.48f, 1f };
+
+            using (LinearGradientBrush brush = new LinearGradientBrush(bounds,
+                colors[0], colors[colors.Length - 1], LinearGradientMode.Vertical))
+            {
+                ColorBlend blend = new ColorBlend(colors.Length);
+                blend.Colors = colors;
+                blend.Positions = positions;
+                brush.InterpolationColors = blend;
+                e.Graphics.FillRectangle(brush, bounds);
+            }
+        }
+
+        private Color ReadThemeColor(string key, Color fallback)
+        {
+            string value = JsonValue.String(activeTheme, key);
+            if (Regex.IsMatch(value, "^#[0-9a-fA-F]{6}$"))
+            {
+                try { return ColorTranslator.FromHtml(value); }
+                catch (ArgumentException) { }
+            }
+            return fallback;
+        }
+
+        private void LogoutClicked(object sender, EventArgs e)
+        {
+            string oldToken = token;
+            sessionVersion++;
+            chatBusy = false;
+            chatSendBusy = false;
+            pmBusy = false;
+            pmSendBusy = false;
+            refreshBusy = false;
+            token = "";
+            chatTimer.Stop();
+            pmTimer.Stop();
+            refreshTimer.Stop();
+            RunApi("POST", "/api/logout", MakeObject(), oldToken, delegate(ApiResult result)
+            {
+                username = "";
+                profile = null;
+                BuildLogin();
+                ShowStatus("Вы вышли из аккаунта.");
+            });
+        }
+
+        private void HandleSessionError(ApiResult result)
+        {
+            if (IsAuthError(result))
+            {
+                sessionVersion++;
+                chatBusy = false;
+                chatSendBusy = false;
+                pmBusy = false;
+                pmSendBusy = false;
+                token = "";
+                chatTimer.Stop();
+                pmTimer.Stop();
+                refreshTimer.Stop();
+                refreshBusy = false;
+                chatBusy = false;
+                chatSendBusy = false;
+                pmBusy = false;
+                pmSendBusy = false;
+                MessageBox.Show(this, "Сессия завершена. Войдите снова.", "Tigrulya2000",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                BuildLogin();
+            }
+            else ShowStatus(result.Error);
+        }
+
+        private static bool IsAuthError(ApiResult result)
+        {
+            return result != null && result.StatusCode == 401;
+        }
+
+        private void ShowStatus(string message)
+        {
+            if (appStatus != null) appStatus.Text = String.IsNullOrEmpty(message) ? "Готово." : message;
+            else if (loginMessage != null) loginMessage.Text = message;
+        }
+
+        private void OnFormClosed(object sender, FormClosedEventArgs e)
+        {
+            chatTimer.Stop();
+            pmTimer.Stop();
+            refreshTimer.Stop();
+            if (token.Length > 0)
+            {
+                string endingToken = token;
+                ThreadPool.QueueUserWorkItem(delegate { new ApiClient(serverUrl, endingToken).Request("POST", "/api/logout", MakeObject()); });
+            }
+        }
+
+        private static Dictionary<string, object> MakeObject()
+        {
+            return new Dictionary<string, object>();
+        }
+
+        private static long LongValue(object value)
+        {
+            long result;
+            return Int64.TryParse(Convert.ToString(value), out result) ? result : 0;
+        }
+
+        private static string TrimPreview(string value, int length)
+        {
+            if (value == null) return "";
+            return value.Length <= length ? value : value.Substring(0, length - 3) + "...";
+        }
+
+        private static string OneLine(string value)
+        {
+            if (value == null) return "";
+            return value.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
+        }
+
+        private static int SelectedFriendId(ListBox list)
+        {
+            FriendItem item = list == null ? null : list.SelectedItem as FriendItem;
+            return item == null ? 0 : item.Id;
+        }
+
+        private static Dictionary<string, object> DefaultTheme()
+        {
+            return Theme(0);
+        }
+
+        private static Dictionary<string, object> Preset(int index)
+        {
+            return Theme(index);
+        }
+
+        private static Dictionary<string, object> Theme(int index)
+        {
+            string[][] values = new string[][] {
+                new string[] { "#0a246a", "#ffffff", "#dce7f7", "#d4d0c8", "#d4d0c8", "#0a246a", "#ffffff", "#ece9d8", "#003399", "#ffffff", "#202020", "#003399", "#0a246a" },
+                new string[] { "#ff69b4", "#ffffff", "#ffe4f0", "#ffc0cb", "#ffb6c1", "#c71585", "#ffffff", "#ffe4ec", "#8b008b", "#4a0028", "#ffb6c1", "#ff69b4", "#c71585" },
+                new string[] { "#001100", "#00ff00", "#008800", "#0a0a0a", "#1a1a1a", "#003300", "#00ff00", "#111111", "#00cc00", "#000000", "#00ff00", "#88ff88", "#003300" },
+                new string[] { "#6600cc", "#ffff00", "#ccff00", "#ccccff", "#e0e0ff", "#9900ff", "#ffff00", "#ddddff", "#0000ff", "#220044", "#ccff00", "#ff00ff", "#6600cc" },
+                new string[] { "#5c0011", "#ffd700", "#e8b4b8", "#8b4557", "#6b2038", "#4a0010", "#ffd700", "#d4a0a0", "#4a0010", "#1a0508", "#e8c4c4", "#ff6b8a", "#722f37" },
+                new string[] { "#0032db", "#ffffff", "#d6f6ff", "#bdeaf2", "#dff8fa", "#0078c8", "#ffffff", "#e8f8ed", "#0066cc", "#003b67", "#dbfff5", "#b4ff64", "#3b8d24" }
+            };
+            int safeIndex = index < 0 || index >= values.Length ? 0 : index;
+            Dictionary<string, object> result = MakeObject();
+            for (int i = 0; i < ThemeKeys.Length; i++) result[ThemeKeys[i]] = values[safeIndex][i];
+            return result;
+        }
+
+        private sealed class FriendItem
+        {
+            public readonly int Id;
+            public readonly string Name;
+            private readonly bool online;
+
+            public FriendItem(Dictionary<string, object> value)
+            {
+                Id = JsonValue.Int(value, "id");
+                Name = JsonValue.String(value, "username");
+                online = JsonValue.Bool(value, "online");
+            }
+
+            public override string ToString() { return Name + (online ? " (в сети)" : " (не в сети)"); }
+        }
+
+        private sealed class RequestItem
+        {
+            public readonly int Id;
+            public readonly int UserId;
+            private readonly string name;
+
+            public RequestItem(Dictionary<string, object> value)
+            {
+                Id = JsonValue.Int(value, "id");
+                UserId = JsonValue.Int(value, "user_id");
+                name = JsonValue.String(value, "username");
+            }
+
+            public override string ToString() { return name; }
+        }
+    }
+}
