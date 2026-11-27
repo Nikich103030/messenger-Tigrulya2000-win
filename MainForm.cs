@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -18,6 +17,56 @@ namespace Tigrulya2000
 {
     internal sealed class MainForm : Form
     {
+        private sealed class CenteredButton : Button
+        {
+            public CenteredButton()
+            {
+                FlatStyle = FlatStyle.Standard;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.OptimizedDoubleBuffer, true);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                ButtonState state = !Enabled
+                    ? ButtonState.Inactive
+                    : Capture && (Control.MouseButtons & MouseButtons.Left) != 0
+                        ? ButtonState.Pushed
+                        : ButtonState.Normal;
+                using (SolidBrush background = new SolidBrush(Enabled ? BackColor : SystemColors.Control))
+                    e.Graphics.FillRectangle(background, ClientRectangle);
+                ControlPaint.DrawBorder3D(e.Graphics, ClientRectangle,
+                    state == ButtonState.Pushed ? Border3DStyle.Sunken : Border3DStyle.Raised);
+
+                Rectangle textBounds = ClientRectangle;
+                textBounds.Inflate(-3, -3);
+                TextRenderer.DrawText(e.Graphics, Text, Font, textBounds,
+                    Enabled ? ForeColor : SystemColors.GrayText,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                    TextFormatFlags.NoPadding);
+
+                if (Focused && ShowFocusCues)
+                {
+                    Rectangle focusBounds = ClientRectangle;
+                    focusBounds.Inflate(-4, -4);
+                    ControlPaint.DrawFocusRectangle(e.Graphics, focusBounds);
+                }
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                Invalidate();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                Invalidate();
+            }
+        }
+
         private static readonly string[] ThemeKeys = new string[] {
             "header_bg", "header_title", "header_subtitle", "body_bg", "nav_bg",
             "win_title_bg", "win_title_fg", "panel_bg", "link_color", "chat_bg",
@@ -33,6 +82,27 @@ namespace Tigrulya2000
         private readonly string credentialsFile;
         private string configWarning;
         private CheckBox rememberPasswordCheckBox;
+        private CheckBox notifyGeneralCheckBox;
+        private CheckBox notifyPrivateCheckBox;
+        private CheckBox notifyRequestsCheckBox;
+        private CheckBox minimizeToTrayCheckBox;
+        private NotifyIcon trayIcon;
+        private ContextMenu trayMenu;
+        private bool trayExitRequested;
+        private bool selectingPreset;
+        private int lastUnreadPrivate = -1;
+        private int lastIncomingRequests = -1;
+        private bool chatLoaded;
+        private string pendingNotificationTarget = "";
+        private int pendingNotificationUserId;
+        private bool notifyGeneral = true;
+        private bool notifyPrivate = true;
+        private bool notifyRequests = true;
+        private bool minimizeToTray = true;
+        private Label themeHeading;
+        private Label notificationHeading;
+        private const int SettingsThemeOffset = 180;
+        private const int PresetCount = 6;
         private string serverUrl;
         private string token = "";
         private string username = "";
@@ -65,6 +135,7 @@ namespace Tigrulya2000
         private Dictionary<string, object> replyTo;
         private Dictionary<string, object> foundProfile;
         private string foundPin = "";
+        private int pinSearchVersion;
 
         private TextBox serverBox;
         private Label brandLabel;
@@ -123,7 +194,7 @@ namespace Tigrulya2000
         private Button resetThemeButton;
         private Button generateThemeButton;
         private Label themeHint;
-        private readonly Label notificationsLabel;
+        private Label notificationsLabel;
         private readonly Random random = new Random();
 
         private delegate void ApiCallback(ApiResult result);
@@ -131,6 +202,9 @@ namespace Tigrulya2000
         public MainForm()
         {
             Text = "Tigrulya2000";
+            try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch (ArgumentException) { }
+            catch (Win32Exception) { }
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Tahoma", 8.25f);
             BackColor = SystemColors.Control;
@@ -141,9 +215,9 @@ namespace Tigrulya2000
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "Tigrulya2000\\credentials.dat");
             serverUrl = LoadServerUrl();
-            notificationsLabel = new Label();
             activeTheme = DefaultTheme();
 
+            LoadClientOptions();
             BuildLogin();
             chatTimer.Interval = 2000;
             chatTimer.Tick += new EventHandler(PollChat);
@@ -152,6 +226,138 @@ namespace Tigrulya2000
             refreshTimer.Interval = 10000;
             refreshTimer.Tick += new EventHandler(RefreshAccountData);
             FormClosed += new FormClosedEventHandler(OnFormClosed);
+        }
+
+        private string ClientOptionsFile
+        {
+            get { return Path.Combine(Path.GetDirectoryName(configFile), "preferences.ini"); }
+        }
+
+        private void LoadClientOptions()
+        {
+            try
+            {
+                if (!File.Exists(ClientOptionsFile)) return;
+                string[] values = File.ReadAllLines(ClientOptionsFile);
+                if (values.Length < 3 || values.Length > 4) return;
+                notifyGeneral = values[0] != "0";
+                notifyPrivate = values[1] != "0";
+                notifyRequests = values.Length < 4 || values[2] != "0";
+                minimizeToTray = values.Length < 4 ? true : values[3] != "0";
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (SecurityException) { }
+        }
+
+        private void ClientOptionChanged(object sender, EventArgs e)
+        {
+            notifyGeneral = notifyGeneralCheckBox.Checked;
+            notifyPrivate = notifyPrivateCheckBox.Checked;
+            notifyRequests = notifyRequestsCheckBox.Checked;
+            minimizeToTray = minimizeToTrayCheckBox.Checked;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(ClientOptionsFile));
+                File.WriteAllLines(ClientOptionsFile, new string[] {
+                    notifyGeneral ? "1" : "0", notifyPrivate ? "1" : "0", notifyRequests ? "1" : "0", minimizeToTray ? "1" : "0"
+                });
+            }
+            catch (IOException exception) { ShowStatus(exception.Message); }
+            catch (UnauthorizedAccessException exception) { ShowStatus(exception.Message); }
+            catch (SecurityException exception) { ShowStatus(exception.Message); }
+        }
+
+        private void EnsureTrayIcon()
+        {
+            if (trayIcon != null) return;
+            trayMenu = new ContextMenu();
+            trayMenu.MenuItems.Add("Открыть", delegate { RestoreFromTray(); });
+            trayMenu.MenuItems.Add("Выйти из приложения", delegate { trayExitRequested = true; Close(); });
+            trayIcon = new NotifyIcon();
+            trayIcon.Icon = Icon ?? SystemIcons.Application;
+            trayIcon.Text = "Tigrulya2000";
+            trayIcon.ContextMenu = trayMenu;
+            trayIcon.DoubleClick += delegate { RestoreFromTray(); };
+            trayIcon.BalloonTipClicked += delegate { OpenNotificationTarget(); };
+        }
+
+        private void HideToTray()
+        {
+            EnsureTrayIcon();
+            trayIcon.Visible = true;
+            Hide();
+        }
+
+        private void RestoreFromTray()
+        {
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Show();
+            if (token.Length == 0 && trayIcon != null) trayIcon.Visible = false;
+            Activate();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Visible && WindowState == FormWindowState.Minimized && minimizeToTray && !String.IsNullOrEmpty(token))
+                HideToTray();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (!e.Cancel && e.CloseReason == CloseReason.UserClosing && !trayExitRequested &&
+                minimizeToTray && token.Length > 0)
+            {
+                HideToTray();
+                e.Cancel = true;
+            }
+        }
+
+        private bool IsReadingChat(RichTextBox log)
+        {
+            TabPage page = tabs == null ? null : tabs.SelectedTab;
+            return Visible && WindowState != FormWindowState.Minimized && Form.ActiveForm == this &&
+                page != null && log != null && page.Contains(log);
+        }
+
+        private void ShowMessageNotification(string title, string message, string target, int userId)
+        {
+            EnsureTrayIcon();
+            pendingNotificationTarget = target ?? "";
+            pendingNotificationUserId = userId;
+            trayIcon.Visible = true;
+            trayIcon.ShowBalloonTip(5000, title, message, ToolTipIcon.Info);
+        }
+
+        private void OpenNotificationTarget()
+        {
+            string target = pendingNotificationTarget;
+            int userId = pendingNotificationUserId;
+            RestoreFromTray();
+            if (tabs == null) return;
+            if (target == "chat")
+                tabs.SelectedIndex = 0;
+            else if (target == "pm")
+            {
+                tabs.SelectedIndex = 2;
+                if (userId > 0 && pmFriendsList != null)
+                {
+                    for (int i = 0; i < pmFriendsList.Items.Count; i++)
+                    {
+                        FriendItem friend = pmFriendsList.Items[i] as FriendItem;
+                        if (friend != null && friend.Id == userId)
+                        {
+                            pmFriendsList.SelectedIndex = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (target == "friends") tabs.SelectedIndex = 1;
+            pendingNotificationTarget = "";
+            pendingNotificationUserId = 0;
         }
 
         private string LoadServerUrl()
@@ -291,11 +497,11 @@ namespace Tigrulya2000
             public IntPtr pbData;
         }
 
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool CryptProtectData(ref DataBlob dataIn, string description,
             IntPtr optionalEntropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob dataOut);
 
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool CryptUnprotectData(ref DataBlob dataIn, out IntPtr description,
             IntPtr optionalEntropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob dataOut);
 
@@ -307,15 +513,24 @@ namespace Tigrulya2000
             registrationMode = false;
             activeTheme = DefaultTheme();
             BackColor = SystemColors.Control;
+            workspaceHeader = null;
+            logoutButton = null;
+            fullScreenButton = null;
+            appStatus = null;
+            while (Controls.Count > 0) Controls[0].Dispose();
+            if (chatContextMenu != null)
+            {
+                chatContextMenu.Dispose();
+                chatContextMenu = null;
+            }
             SetWindowLayout(false);
-            Controls.Clear();
             loginPanel = new Panel();
             loginPanel.Dock = DockStyle.Fill;
             loginPanel.AutoScroll = true;
-            loginPanel.AutoScrollMinSize = new Size(620, 420);
+            loginPanel.AutoScrollMinSize = new Size(570, 420);
             Controls.Add(loginPanel);
             loginContent = new Panel();
-            loginContent.SetBounds(0, 0, 620, 420);
+            loginContent.SetBounds(0, 0, 570, 420);
             loginPanel.Controls.Add(loginContent);
             loginPanel.Resize += new EventHandler(LoginPanelResized);
 
@@ -324,19 +539,19 @@ namespace Tigrulya2000
             title.Font = new Font("Tahoma", 18, FontStyle.Bold);
             title.ForeColor = Color.FromArgb(10, 36, 106);
             title.TextAlign = ContentAlignment.MiddleCenter;
-            title.SetBounds(30, 8, 560, 36);
+            title.SetBounds(20, 8, 530, 36);
             loginContent.Controls.Add(title);
 
             Label subtitle = new Label();
             subtitle.Text = "Настольный чат для Windows 2000 и новее";
             subtitle.ForeColor = SystemColors.GrayText;
             subtitle.TextAlign = ContentAlignment.MiddleCenter;
-            subtitle.SetBounds(30, 44, 560, 22);
+            subtitle.SetBounds(20, 44, 530, 22);
             loginContent.Controls.Add(subtitle);
 
             serverGroup = new GroupBox();
             serverGroup.Text = "Подключение к серверу";
-            serverGroup.SetBounds(55, 78, 510, 78);
+            serverGroup.SetBounds(30, 78, 510, 78);
             loginContent.Controls.Add(serverGroup);
             Label serverLabel = new Label();
             serverLabel.Text = "Адрес API:";
@@ -354,7 +569,7 @@ namespace Tigrulya2000
 
             loginGroup = new GroupBox();
             loginGroup.Text = "Вход в аккаунт";
-            loginGroup.SetBounds(55, 164, 510, 144);
+            loginGroup.SetBounds(30, 164, 510, 144);
             loginContent.Controls.Add(loginGroup);
             AddField(loginGroup, "Имя пользователя:", 18, 28, out loginNameBox);
             AddField(loginGroup, "Пароль:", 18, 70, out loginPasswordBox);
@@ -373,7 +588,7 @@ namespace Tigrulya2000
 
             registerGroup = new GroupBox();
             registerGroup.Text = "Новый аккаунт";
-            registerGroup.SetBounds(55, 164, 510, 176);
+            registerGroup.SetBounds(30, 164, 510, 176);
             registerGroup.Visible = false;
             loginContent.Controls.Add(registerGroup);
             AddField(registerGroup, "Имя пользователя:", 18, 28, out registerNameBox);
@@ -392,13 +607,13 @@ namespace Tigrulya2000
             authModeButton.Text = "Нет аккаунта? Создать";
             authModeButton.FlatStyle = FlatStyle.Flat;
             authModeButton.ForeColor = Color.FromArgb(0, 51, 153);
-            authModeButton.SetBounds(55, 314, 190, 26);
+            authModeButton.SetBounds(30, 314, 190, 26);
             authModeButton.Click += new EventHandler(AuthModeClicked);
             loginContent.Controls.Add(authModeButton);
 
             loginMessage = new Label();
             loginMessage.ForeColor = Color.DarkRed;
-            loginMessage.SetBounds(55, 346, 510, 34);
+            loginMessage.SetBounds(30, 346, 510, 34);
             if (!String.IsNullOrEmpty(configWarning))
                 loginMessage.Text = configWarning;
             loginContent.Controls.Add(loginMessage);
@@ -407,7 +622,7 @@ namespace Tigrulya2000
             loginNote.Text = ".NET Framework 2.0 · Win32 controls · настройки сервера сохраняются локально";
             loginNote.ForeColor = SystemColors.GrayText;
             loginNote.TextAlign = ContentAlignment.MiddleCenter;
-            loginNote.SetBounds(20, 382, 580, 22);
+            loginNote.SetBounds(20, 382, 530, 22);
             loginContent.Controls.Add(loginNote);
             PositionLoginContent();
         }
@@ -420,9 +635,19 @@ namespace Tigrulya2000
         private void PositionLoginContent()
         {
             if (loginPanel == null || loginContent == null) return;
-            int x = Math.Max(0, (loginPanel.ClientSize.Width - loginContent.Width) / 2);
-            int y = Math.Max(0, (loginPanel.ClientSize.Height - loginContent.Height) / 2);
-            loginContent.Location = new Point(x, y);
+            Point scroll = loginPanel.AutoScrollPosition;
+            int width = loginPanel.ClientSize.Width;
+            int height = loginPanel.ClientSize.Height;
+            if (loginPanel.HorizontalScroll.Visible) height += SystemInformation.HorizontalScrollBarHeight;
+            if (loginPanel.VerticalScroll.Visible) width += SystemInformation.VerticalScrollBarWidth;
+            bool needsVertical = loginContent.Height > height ||
+                (loginContent.Width > width && loginContent.Height > height - SystemInformation.HorizontalScrollBarHeight);
+            if (needsVertical) width -= SystemInformation.VerticalScrollBarWidth;
+            if (loginContent.Width > width) height -= SystemInformation.HorizontalScrollBarHeight;
+            int x = Math.Max(0, (width - loginContent.Width) / 2);
+            int y = Math.Max(0, (height - loginContent.Height) / 2);
+            loginContent.Location = new Point(x + scroll.X, y + scroll.Y);
+            loginPanel.PerformLayout();
         }
 
         private void AuthModeClicked(object sender, EventArgs e)
@@ -436,11 +661,11 @@ namespace Tigrulya2000
                 : "Нет аккаунта? Создать";
             int groupHeight = registrationMode ? 176 : 144;
             int modeButtonY = 164 + groupHeight + 6;
-            authModeButton.SetBounds(55, modeButtonY, 190, 26);
-            loginMessage.SetBounds(55, modeButtonY + 32, 510, 34);
-            loginNote.SetBounds(20, modeButtonY + 68, 580, 22);
+            authModeButton.SetBounds(30, modeButtonY, 190, 26);
+            loginMessage.SetBounds(30, modeButtonY + 32, 510, 34);
+            loginNote.SetBounds(20, modeButtonY + 68, 530, 22);
             loginContent.Height = modeButtonY + 106;
-            loginPanel.AutoScrollMinSize = new Size(620, loginContent.Height);
+            loginPanel.AutoScrollMinSize = new Size(loginContent.Width, loginContent.Height);
             PositionLoginContent();
             loginMessage.Text = registrationMode || String.IsNullOrEmpty(configWarning)
                 ? "" : configWarning;
@@ -478,17 +703,27 @@ namespace Tigrulya2000
             catch (SecurityException exception) { ShowLoginError(new ApiResult(exception.Message)); }
         }
 
+        private void SetAuthBusy(bool busy)
+        {
+            authBusy = busy;
+            serverGroup.Enabled = !busy;
+            loginGroup.Enabled = !busy;
+            registerGroup.Enabled = !busy;
+            authModeButton.Enabled = !busy;
+        }
+
         private void LoginClicked(object sender, EventArgs e)
         {
             if (authBusy || !PrepareServer()) return;
-            authBusy = true;
+            SetAuthBusy(true);
+            loginMessage.ForeColor = SystemColors.ControlText;
             loginMessage.Text = "Подключение...";
             Dictionary<string, object> body = MakeObject();
             body["username"] = loginNameBox.Text;
             body["password"] = loginPasswordBox.Text;
             RunApi("POST", "/api/login", body, "", delegate(ApiResult result)
             {
-                authBusy = false;
+                SetAuthBusy(false);
                 if (!result.Ok) { ShowLoginError(result); return; }
                 string credentialWarning = null;
                 try { SaveRememberedCredentials(); }
@@ -517,11 +752,12 @@ namespace Tigrulya2000
             Dictionary<string, object> body = MakeObject();
             body["username"] = registerNameBox.Text;
             body["password"] = registerPasswordBox.Text;
-            authBusy = true;
+            SetAuthBusy(true);
+            loginMessage.ForeColor = SystemColors.ControlText;
             loginMessage.Text = "Регистрация...";
             RunApi("POST", "/api/register", body, "", delegate(ApiResult result)
             {
-                authBusy = false;
+                SetAuthBusy(false);
                 if (!result.Ok) { ShowLoginError(result); return; }
                 StartSession(result);
             });
@@ -566,6 +802,21 @@ namespace Tigrulya2000
                 ShowLoginError(new ApiResult("Сервер не вернул токен сессии."));
                 return;
             }
+            profile = null;
+            chatMessages.Clear();
+            chatMessageStarts.Clear();
+            chatMessageEnds.Clear();
+            lastChatId = 0;
+            chatLoaded = false;
+            lastUnreadPrivate = -1;
+            replyTo = null;
+            contextChatMessageId = 0;
+            pmMessages.Clear();
+            lastPmId = 0;
+            pmUserId = 0;
+            pmUsername = "";
+            foundProfile = null;
+            foundPin = "";
             BuildWorkspace();
             LoadInitialData();
         }
@@ -573,7 +824,7 @@ namespace Tigrulya2000
         private void BuildWorkspace()
         {
             SetWindowLayout(true);
-            Controls.Clear();
+            while (Controls.Count > 0) Controls[0].Dispose();
             workspaceLayout = new TableLayoutPanel();
             workspaceLayout.Dock = DockStyle.Fill;
             workspaceLayout.ColumnCount = 1;
@@ -600,6 +851,7 @@ namespace Tigrulya2000
             brandLabel.SetBounds(12, 10, 220, 22);
             workspaceHeader.Controls.Add(brandLabel);
 
+            notificationsLabel = new Label();
             notificationsLabel.Text = "Пользователь: " + username;
             notificationsLabel.ForeColor = Color.White;
             notificationsLabel.TextAlign = ContentAlignment.MiddleRight;
@@ -624,7 +876,7 @@ namespace Tigrulya2000
             BuildFriendsTab();
             BuildPrivateTab();
             BuildProfileTab();
-            BuildThemeTab();
+            BuildSettingsTab();
 
             appStatus = new Label();
             appStatus.Text = "Подключено к " + serverUrl;
@@ -651,15 +903,15 @@ namespace Tigrulya2000
             int fullScreenLeft = logoutLeft - fullScreenWidth - 8;
             if (workspaceLayout != null && workspaceLayout.RowStyles.Count > 0)
                 workspaceLayout.RowStyles[0].Height = 42;
-            brandLabel.Text = "Tigrulya2000";
-            brandLabel.Font = new Font("Tahoma", 10, FontStyle.Bold);
+            int notificationLeft = Math.Min(140, Math.Max(12, fullScreenLeft - 8));
             brandLabel.TextAlign = ContentAlignment.MiddleLeft;
-            brandLabel.SetBounds(12, 10, 220, 22);
+            brandLabel.AutoEllipsis = true;
+            brandLabel.SetBounds(12, 10, Math.Max(0, notificationLeft - 20), 22);
             logoutButton.SetBounds(logoutLeft, 7, logoutWidth, 27);
             fullScreenButton.Text = fullScreen ? "Оконный режим" : "Полный экран";
             fullScreenButton.SetBounds(fullScreenLeft, 7, fullScreenWidth, 27);
             notificationsLabel.TextAlign = ContentAlignment.MiddleRight;
-            notificationsLabel.SetBounds(240, 10, Math.Max(0, fullScreenLeft - 252), 22);
+            notificationsLabel.SetBounds(notificationLeft, 10, Math.Max(0, fullScreenLeft - notificationLeft - 8), 22);
         }
 
         private void FullScreenClicked(object sender, EventArgs e)
@@ -791,7 +1043,9 @@ namespace Tigrulya2000
             replyLabel.Margin = new Padding(0, 0, 6, 0);
             replyRow.Controls.Add(replyLabel, 0, 0);
             Button clear = new Button();
-            clear.Text = "Сбросить ответ";
+            clear.Text = "Сбросить";
+            clear.TextAlign = ContentAlignment.MiddleCenter;
+            clear.FlatStyle = FlatStyle.Standard;
             clear.Dock = DockStyle.Fill;
             clear.Margin = Padding.Empty;
             clear.Click += new EventHandler(ClearReplyClicked);
@@ -867,6 +1121,7 @@ namespace Tigrulya2000
             cancelRequestButton.Click += new EventHandler(CancelRequestClicked);
             page.Controls.Add(cancelRequestButton);
 
+            page.AutoScroll = true;
             page.Resize += new EventHandler(FriendsPageResized);
             LayoutFriendsPage(page);
         }
@@ -879,7 +1134,8 @@ namespace Tigrulya2000
         private void LayoutFriendsPage(TabPage page)
         {
             if (page == null || friendsList == null || incomingList == null || outgoingList == null) return;
-            int width = Math.Max(320, page.ClientSize.Width);
+            Point scroll = page.AutoScrollPosition;
+            int width = Math.Max(320, ScrollPageWidth(page));
             int margin = 8;
             int gap = 8;
             int searchHeight = 164;
@@ -891,10 +1147,9 @@ namespace Tigrulya2000
             int outgoingHeight = 148;
             int end = outgoingTop + outgoingHeight + 38;
 
-            page.AutoScroll = true;
-            page.AutoScrollMinSize = new Size(0, end + margin);
+            page.SuspendLayout();
             friendsSearchGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            friendsSearchGroup.SetBounds(margin, margin, width - margin * 2, searchHeight);
+            friendsSearchGroup.SetBounds(margin + scroll.X, margin + scroll.Y, width - margin * 2, searchHeight);
             pinCaption.SetBounds(12, 20, 190, 18);
             pinBox.SetBounds(12, 42, Math.Min(190, Math.Max(110, width / 3)), 24);
             findPinButton.SetBounds(pinBox.Right + 8, 41, 82, 27);
@@ -907,22 +1162,25 @@ namespace Tigrulya2000
             Control incomingGroup = incomingList.Parent;
             friendsGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             incomingGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            friendsGroup.SetBounds(left, listsTop, columnWidth, groupHeight);
-            incomingGroup.SetBounds(right, listsTop, columnWidth, groupHeight);
+            friendsGroup.SetBounds(left + scroll.X, listsTop + scroll.Y, columnWidth, groupHeight);
+            incomingGroup.SetBounds(right + scroll.X, listsTop + scroll.Y, columnWidth, groupHeight);
             friendsList.SetBounds(10, 22, columnWidth - 22, groupHeight - 32);
             incomingList.SetBounds(10, 22, columnWidth - 22, groupHeight - 32);
 
             int actionWidth = Math.Max(64, (columnWidth - 8) / 2);
-            acceptRequestButton.SetBounds(right, actionTop, actionWidth, 27);
-            declineRequestButton.SetBounds(right + actionWidth + 8, actionTop, actionWidth, 27);
-            removeFriendButton.SetBounds(left, actionTop, Math.Min(160, columnWidth), 27);
+            acceptRequestButton.SetBounds(right + scroll.X, actionTop + scroll.Y, actionWidth, 27);
+            declineRequestButton.SetBounds(right + actionWidth + 8 + scroll.X, actionTop + scroll.Y, actionWidth, 27);
+            removeFriendButton.SetBounds(left + scroll.X, actionTop + scroll.Y, Math.Min(160, columnWidth), 27);
 
             Control outgoingGroup = outgoingList.Parent;
             outgoingGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            outgoingGroup.SetBounds(margin, outgoingTop, width - margin * 2, outgoingHeight);
+            outgoingGroup.SetBounds(margin + scroll.X, outgoingTop + scroll.Y, width - margin * 2, outgoingHeight);
             outgoingList.SetBounds(10, 22, width - margin * 2 - 22, outgoingHeight - 32);
-            cancelRequestButton.SetBounds(margin, outgoingTop + outgoingHeight + 5,
+            cancelRequestButton.SetBounds(margin + scroll.X, outgoingTop + outgoingHeight + 5 + scroll.Y,
                 Math.Min(170, width - margin * 2), 27);
+            page.AutoScrollMinSize = new Size(width, end + margin);
+            page.ResumeLayout();
+            page.PerformLayout();
         }
 
         private void BuildPrivateTab()
@@ -1055,9 +1313,82 @@ namespace Tigrulya2000
             layout.Controls.Add(save, 0, 5);
         }
 
-        private void BuildThemeTab()
+        private Label NewSettingsHeading(string text)
         {
-            TabPage page = NewTab("Темы");
+            Label heading = new Label();
+            heading.Text = text;
+            heading.Font = new Font(Font, FontStyle.Bold);
+            heading.TextAlign = ContentAlignment.MiddleLeft;
+            heading.Padding = new Padding(8, 0, 6, 0);
+            heading.AutoEllipsis = true;
+            ApplySettingsHeadingColors(heading);
+            return heading;
+        }
+
+        private void ApplySettingsHeadingColors(Label heading)
+        {
+            Color background = ReadThemeColor("win_title_bg", SystemColors.ActiveCaption);
+            Color foreground = ReadThemeColor("win_title_fg", SystemColors.ActiveCaptionText);
+            double backgroundLight = ColorLuminance(background);
+            double foregroundLight = ColorLuminance(foreground);
+            if ((Math.Max(backgroundLight, foregroundLight) + 0.05) /
+                (Math.Min(backgroundLight, foregroundLight) + 0.05) < 4.5)
+                foreground = backgroundLight > 0.179 ? Color.Black : Color.White;
+            heading.BackColor = background;
+            heading.ForeColor = foreground;
+        }
+
+        private static double ColorLuminance(Color color)
+        {
+            return 0.2126 * LinearColorChannel(color.R) + 0.7152 * LinearColorChannel(color.G) +
+                0.0722 * LinearColorChannel(color.B);
+        }
+
+        private static double LinearColorChannel(byte value)
+        {
+            double channel = value / 255.0;
+            return channel <= 0.04045 ? channel / 12.92 : Math.Pow((channel + 0.055) / 1.055, 2.4);
+        }
+
+        private void BuildSettingsTab()
+        {
+            TabPage page = NewTab("Настройки");
+            notificationHeading = NewSettingsHeading("Уведомления и фоновый режим");
+            page.Controls.Add(notificationHeading);
+            themeHeading = NewSettingsHeading("Оформление");
+            page.Controls.Add(themeHeading);
+            notifyGeneralCheckBox = new CheckBox();
+            notifyGeneralCheckBox.Text = "Уведомлять о новых сообщениях в общем чате";
+            notifyGeneralCheckBox.SetBounds(16, 40, 420, 24);
+            page.Controls.Add(notifyGeneralCheckBox);
+            notifyPrivateCheckBox = new CheckBox();
+            notifyPrivateCheckBox.Text = "Уведомлять о новых личных сообщениях";
+            notifyPrivateCheckBox.SetBounds(16, 68, 420, 24);
+            page.Controls.Add(notifyPrivateCheckBox);
+            notifyRequestsCheckBox = new CheckBox();
+            notifyRequestsCheckBox.Text = "Уведомлять о новых заявках в друзья";
+            notifyRequestsCheckBox.SetBounds(16, 96, 420, 24);
+            page.Controls.Add(notifyRequestsCheckBox);
+            minimizeToTrayCheckBox = new CheckBox();
+            minimizeToTrayCheckBox.Text = "Сворачивать приложение в область уведомлений";
+            minimizeToTrayCheckBox.SetBounds(16, 124, 420, 24);
+            page.Controls.Add(minimizeToTrayCheckBox);
+            notifyGeneralCheckBox.Checked = notifyGeneral;
+            notifyPrivateCheckBox.Checked = notifyPrivate;
+            minimizeToTrayCheckBox.Checked = minimizeToTray;
+            notifyRequestsCheckBox.Checked = notifyRequests;
+            notifyGeneralCheckBox.CheckedChanged += new EventHandler(ClientOptionChanged);
+            notifyPrivateCheckBox.CheckedChanged += new EventHandler(ClientOptionChanged);
+            notifyRequestsCheckBox.CheckedChanged += new EventHandler(ClientOptionChanged);
+            minimizeToTrayCheckBox.CheckedChanged += new EventHandler(ClientOptionChanged);
+            BuildThemeControls(page);
+            FillThemeFields(activeTheme);
+            page.Resize += new EventHandler(ThemePageResized);
+            LayoutThemePage(page);
+        }
+
+        private void BuildThemeControls(TabPage page)
+        {
             presetLabel = new Label();
             presetLabel.Text = "Готовая палитра:";
             presetLabel.SetBounds(16, 16, 120, 20);
@@ -1065,9 +1396,8 @@ namespace Tigrulya2000
             presetBox = new ComboBox();
             presetBox.DropDownStyle = ComboBoxStyle.DropDownList;
             presetBox.Items.AddRange(new object[] {
-                "Win98", "Розовая", "Matrix", "Кислотная", "Бардельный", "Frutiger Aero"
+                "Win98", "Розовая", "Matrix", "Кислотная", "Бардельный", "Frutiger Aero", "Своя палитра"
             });
-            presetBox.SelectedIndex = 0;
             presetBox.SetBounds(140, 13, 220, 24);
             presetBox.SelectedIndexChanged += new EventHandler(PresetChanged);
             page.Controls.Add(presetBox);
@@ -1093,16 +1423,19 @@ namespace Tigrulya2000
                 page.Controls.Add(swatch);
             }
 
-            saveThemeButton = new Button();
+            saveThemeButton = new CenteredButton();
             saveThemeButton.Text = "Сохранить на сервере";
+            saveThemeButton.TextAlign = ContentAlignment.MiddleCenter;
             saveThemeButton.Click += new EventHandler(SaveThemeClicked);
             page.Controls.Add(saveThemeButton);
-            resetThemeButton = new Button();
+            resetThemeButton = new CenteredButton();
             resetThemeButton.Text = "Сбросить";
+            resetThemeButton.TextAlign = ContentAlignment.MiddleCenter;
             resetThemeButton.Click += new EventHandler(ResetThemeClicked);
             page.Controls.Add(resetThemeButton);
-            generateThemeButton = new Button();
+            generateThemeButton = new CenteredButton();
             generateThemeButton.Text = "Случайная палитра";
+            generateThemeButton.TextAlign = ContentAlignment.MiddleCenter;
             generateThemeButton.Click += new EventHandler(GenerateThemeClicked);
             page.Controls.Add(generateThemeButton);
             themeHint = new Label();
@@ -1111,8 +1444,6 @@ namespace Tigrulya2000
             themeHint.AutoEllipsis = true;
             page.Controls.Add(themeHint);
             page.AutoScroll = true;
-            page.Resize += new EventHandler(ThemePageResized);
-            LayoutThemePage(page);
         }
 
         private void ThemePageResized(object sender, EventArgs e)
@@ -1120,52 +1451,69 @@ namespace Tigrulya2000
             LayoutThemePage((TabPage)sender);
         }
 
+        private static int ScrollPageWidth(TabPage page)
+        {
+            return page.ClientSize.Width - (page.VerticalScroll.Visible ? 0 : SystemInformation.VerticalScrollBarWidth);
+        }
+
         private void LayoutThemePage(TabPage page)
         {
-            if (page == null || themeLabels[0] == null) return;
-            int width = Math.Max(280, page.ClientSize.Width);
+            if (page == null || themeLabels[ThemeKeys.Length - 1] == null || themeHint == null) return;
+            Point scroll = page.AutoScrollPosition;
+            int width = Math.Max(280, ScrollPageWidth(page));
             int margin = 16;
-            bool twoColumns = width >= 850;
+            bool twoColumns = width >= 410;
             int columns = twoColumns ? 2 : 1;
             int columnWidth = (width - margin * 2 - (columns - 1) * 20) / columns;
             int rowHeight = 48;
             int rows = twoColumns ? (ThemeKeys.Length + 1) / 2 : ThemeKeys.Length;
 
-            presetLabel.SetBounds(16, 16, 120, 20);
-            presetBox.SetBounds(140, 13, Math.Min(220, Math.Max(120, width - 156)), 24);
+            page.SuspendLayout();
+            int left = margin + scroll.X;
+            int contentWidth = width - margin * 2;
+            notificationHeading.SetBounds(left, 12 + scroll.Y, contentWidth, 24);
+            notifyGeneralCheckBox.SetBounds(left, 40 + scroll.Y, contentWidth, 24);
+            notifyPrivateCheckBox.SetBounds(left, 68 + scroll.Y, contentWidth, 24);
+            notifyRequestsCheckBox.SetBounds(left, 96 + scroll.Y, contentWidth, 24);
+            minimizeToTrayCheckBox.SetBounds(left, 124 + scroll.Y, contentWidth, 24);
+            themeHeading.SetBounds(left, 160 + scroll.Y, contentWidth, 24);
+            presetLabel.SetBounds(left, SettingsThemeOffset + 16 + scroll.Y, 120, 20);
+            presetBox.SetBounds(140 + scroll.X, SettingsThemeOffset + 13 + scroll.Y, Math.Min(220, Math.Max(120, width - 156)), 24);
             for (int i = 0; i < ThemeKeys.Length; i++)
             {
                 int column = twoColumns ? i % 2 : 0;
                 int row = twoColumns ? i / 2 : i;
-                int x = margin + column * (columnWidth + 20);
-                int y = 54 + row * rowHeight;
+                int x = margin + column * (columnWidth + 20) + scroll.X;
+                int y = SettingsThemeOffset + 54 + row * rowHeight + scroll.Y;
                 themeLabels[i].SetBounds(x, y, columnWidth - 8, 20);
                 themeBoxes[i].SetBounds(x, y + 22, 100, 22);
                 themeSwatches[i].SetBounds(x + 108, y + 22, 32, 22);
             }
 
-            int actionsTop = 54 + rows * rowHeight + 8;
-            int buttonGap = 8;
-            int saveWidth = Math.Min(156, width - margin * 2);
-            int resetWidth = 90;
-            int generateWidth = 142;
-            if (saveWidth + resetWidth + generateWidth + buttonGap * 2 <= width - margin * 2)
+            int actionsTop = SettingsThemeOffset + 54 + rows * rowHeight + 8 + scroll.Y;
+            Button[] buttons = new Button[] { saveThemeButton, resetThemeButton, generateThemeButton };
+            int[] widths = new int[] { 156, 90, 142 };
+            int availableWidth = width - margin * 2;
+            int first = 0;
+            while (first < buttons.Length)
             {
-                saveThemeButton.SetBounds(margin, actionsTop, saveWidth, 28);
-                resetThemeButton.SetBounds(margin + saveWidth + buttonGap, actionsTop, resetWidth, 28);
-                generateThemeButton.SetBounds(margin + saveWidth + buttonGap + resetWidth + buttonGap,
-                    actionsTop, generateWidth, 28);
-                themeHint.SetBounds(margin, actionsTop + 36, width - margin * 2, 36);
-                page.AutoScrollMinSize = new Size(0, actionsTop + 78);
+                int next = first + 1;
+                int rowWidth = widths[first];
+                while (next < buttons.Length && rowWidth + 8 + widths[next] <= availableWidth)
+                    rowWidth += 8 + widths[next++];
+                int x = (width - rowWidth) / 2 + scroll.X;
+                for (int i = first; i < next; i++)
+                {
+                    buttons[i].SetBounds(x, actionsTop, widths[i], 28);
+                    x += widths[i] + 8;
+                }
+                first = next;
+                actionsTop += 36;
             }
-            else
-            {
-                saveThemeButton.SetBounds(margin, actionsTop, saveWidth, 28);
-                resetThemeButton.SetBounds(margin + saveWidth + buttonGap, actionsTop, resetWidth, 28);
-                generateThemeButton.SetBounds(margin, actionsTop + 36, generateWidth, 28);
-                themeHint.SetBounds(margin, actionsTop + 70, width - margin * 2, 40);
-                page.AutoScrollMinSize = new Size(0, actionsTop + 116);
-            }
+            themeHint.SetBounds(margin + scroll.X, actionsTop, availableWidth, 40);
+            page.AutoScrollMinSize = new Size(width, themeHint.Bottom - scroll.Y + 8);
+            page.ResumeLayout();
+            page.PerformLayout();
         }
 
         private void AddListGroup(Control parent, string title, int x, int y, int width, int height, out ListBox list)
@@ -1206,16 +1554,8 @@ namespace Tigrulya2000
                 notificationsLabel.Text = "Пользователь: " + username;
                 LoadProfileFields();
             });
-            RunApi("GET", "/api/messages", null, token, delegate(ApiResult result)
-            {
-                if (!result.Ok) { ShowStatus(result.Error); return; }
-                chatMessages.Clear();
-                lastChatId = 0;
-                ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
-                if (messages == null) { ShowStatus("Сервер вернул список сообщений в неожиданном формате."); return; }
-                AddChatMessages(messages, true);
-                chatTimer.Start();
-            });
+            chatTimer.Start();
+            PollChat(null, EventArgs.Empty);
             RunApi("GET", "/api/theme", null, token, delegate(ApiResult result)
             {
                 if (!result.Ok) { ShowStatus(result.Error); return; }
@@ -1256,30 +1596,25 @@ namespace Tigrulya2000
         {
             if (chatBusy || token.Length == 0) return;
             chatBusy = true;
-            RunApi("GET", "/api/messages?since=" + lastChatId, null, token, delegate(ApiResult result)
+            string path = lastChatId == 0 ? "/api/messages" : "/api/messages?since=" + lastChatId;
+            RunApi("GET", path, null, token, delegate(ApiResult result)
             {
                 chatBusy = false;
                 if (result.Ok)
                 {
                     ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
                     if (messages == null) ShowStatus("Сервер вернул список сообщений в неожиданном формате.");
-                    else AddChatMessages(messages, false);
+                    else AddChatMessages(messages);
                 }
                 else if (IsAuthError(result)) HandleSessionError(result);
                 else ShowStatus(result.Error);
             });
         }
 
-        private void AddChatMessages(ArrayListCompat messages, bool replace)
+        private void AddChatMessages(ArrayListCompat messages)
         {
-            if (replace)
-            {
-                chatMessages.Clear();
-                lastChatId = 0;
-                replyTo = null;
-                if (replyLabel != null) replyLabel.Text = "Правый щелчок по сообщению — ответ";
-            }
             int firstNewMessage = chatMessages.Count;
+            int newIncoming = 0;
             for (int i = 0; i < messages.Count; i++)
             {
                 Dictionary<string, object> message = JsonValue.Object(messages[i]);
@@ -1288,9 +1623,13 @@ namespace Tigrulya2000
                 if (id <= lastChatId) continue;
                 chatMessages.Add(message);
                 lastChatId = id;
+                if (!String.Equals(JsonValue.String(message, "username"), username, StringComparison.OrdinalIgnoreCase))
+                    newIncoming++;
             }
-            if (replace) RenderChat(0, true);
-            else if (chatMessages.Count > firstNewMessage) RenderChat(firstNewMessage, false);
+            if (chatLoaded && notifyGeneral && newIncoming > 0 && !IsReadingChat(chatLog))
+                ShowMessageNotification("Общий чат", "Новых сообщений: " + newIncoming, "chat", 0);
+            chatLoaded = true;
+            if (chatMessages.Count > firstNewMessage) RenderChat(firstNewMessage, false);
         }
 
         private void RenderChat(int firstMessage, bool clear)
@@ -1536,11 +1875,7 @@ namespace Tigrulya2000
                 chatInput.Clear();
                 replyTo = null;
                 replyLabel.Text = "Правый щелчок по сообщению — ответ";
-                Dictionary<string, object> message = JsonValue.Object(JsonValue.Get(result.Data, "message"));
-                if (message == null) { ShowStatus("Сервер не вернул отправленное сообщение."); return; }
-                ArrayList list = new ArrayList();
-                list.Add(message);
-                AddChatMessages(new ArrayListCompat(list), false);
+                PollChat(null, EventArgs.Empty);
                 chatInput.Focus();
             });
         }
@@ -1579,9 +1914,31 @@ namespace Tigrulya2000
                     {
                         refreshBusy = false;
                         if (notificationResult.Ok)
+                        {
                             notificationsLabel.Text = username + " · заявки: " +
                                 JsonValue.String(notificationResult.Data, "incoming_requests") +
                                 " · непрочитанные ЛС: " + JsonValue.String(notificationResult.Data, "unread_pm");
+                            int unread;
+                            if (Int32.TryParse(JsonValue.String(notificationResult.Data, "unread_pm"), out unread) && unread >= 0)
+                            {
+                                if (notifyPrivate && lastUnreadPrivate >= 0 && unread > lastUnreadPrivate)
+                                {
+                                    string fromUsername = JsonValue.String(notificationResult.Data, "unread_pm_from_username");
+                                    int senderId = JsonValue.Int(notificationResult.Data, "unread_pm_from_user_id");
+                                    string text = fromUsername.Length == 0 ? "Новое личное сообщение" :
+                                        "Новое сообщение от " + fromUsername;
+                                    ShowMessageNotification("Личные сообщения", text, "pm", senderId);
+                                }
+                                lastUnreadPrivate = unread;
+                            }
+                            int requests;
+                            if (Int32.TryParse(JsonValue.String(notificationResult.Data, "incoming_requests"), out requests) && requests >= 0)
+                            {
+                                if (notifyRequests && lastIncomingRequests >= 0 && requests > lastIncomingRequests)
+                                    ShowMessageNotification("Заявки в друзья", "Новых заявок: " + (requests - lastIncomingRequests), "friends", 0);
+                                lastIncomingRequests = requests;
+                            }
+                        }
                         else if (IsAuthError(notificationResult)) HandleSessionError(notificationResult);
                         else ShowStatus(notificationResult.Error);
                     });
@@ -1589,10 +1946,19 @@ namespace Tigrulya2000
             });
         }
 
+        private int FindUnreadFriendId()
+        {
+            if (pmUserId > 0) return pmUserId;
+            return 0;
+        }
+
         private void FillFriends(ArrayListCompat values)
         {
             int oldSelectedId = SelectedFriendId(pmFriendsList);
+            int oldFriendId = SelectedFriendId(friendsList);
             updatingFriends = true;
+            friendsList.BeginUpdate();
+            pmFriendsList.BeginUpdate();
             friendsList.Items.Clear();
             pmFriendsList.Items.Clear();
             for (int i = 0; i < values.Count; i++)
@@ -1602,8 +1968,11 @@ namespace Tigrulya2000
                 FriendItem friend = new FriendItem(data);
                 friendsList.Items.Add(friend);
                 pmFriendsList.Items.Add(friend);
+                if (friend.Id == oldFriendId) friendsList.SelectedItem = friend;
                 if (friend.Id == oldSelectedId) pmFriendsList.SelectedItem = friend;
             }
+            friendsList.EndUpdate();
+            pmFriendsList.EndUpdate();
             updatingFriends = false;
             if (oldSelectedId != SelectedFriendId(pmFriendsList))
                 PmFriendSelected(pmFriendsList, EventArgs.Empty);
@@ -1622,13 +1991,16 @@ namespace Tigrulya2000
 
         private void SearchPinClicked(object sender, EventArgs e)
         {
+            int searchVersion = ++pinSearchVersion;
+            foundProfile = null;
+            searchAction.Visible = false;
             string pin = Regex.Replace(pinBox.Text, "[^0-9]", "");
             if (pin.Length != 8) { searchResult.Text = "Введите PIN из 8 цифр."; return; }
             foundPin = pin;
             searchResult.Text = "Поиск...";
-            searchAction.Visible = false;
             RunApi("GET", "/api/profile/pin/" + pin, null, token, delegate(ApiResult result)
             {
+                if (searchVersion != pinSearchVersion) return;
                 if (!result.Ok)
                 {
                     foundProfile = null;
@@ -1760,6 +2132,9 @@ namespace Tigrulya2000
             if (selected == null)
             {
                 pmUserId = 0;
+                pmUsername = "";
+                pmMessages.Clear();
+                lastPmId = 0;
                 pmTitle.Text = "Выберите друга слева";
                 pmLog.Clear();
                 pmTimer.Stop();
@@ -1778,7 +2153,7 @@ namespace Tigrulya2000
 
         private void PollPrivateMessages(object sender, EventArgs e)
         {
-            if (!pmBusy && pmUserId > 0) LoadPrivateMessages(false);
+            if (!pmBusy && pmUserId > 0 && IsReadingChat(pmLog)) LoadPrivateMessages(false);
         }
 
         private void LoadPrivateMessages(bool replace)
@@ -1800,6 +2175,7 @@ namespace Tigrulya2000
                 ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
                 if (messages == null) { ShowStatus("Сервер вернул список личных сообщений в неожиданном формате."); return; }
                 if (replace) { pmMessages.Clear(); lastPmId = 0; }
+                int firstNewMessage = pmMessages.Count;
                 for (int i = 0; i < messages.Count; i++)
                 {
                     Dictionary<string, object> message = JsonValue.Object(messages[i]);
@@ -1809,14 +2185,15 @@ namespace Tigrulya2000
                     pmMessages.Add(message);
                     lastPmId = id;
                 }
-                RenderPrivateMessages();
+                if (replace || pmMessages.Count > firstNewMessage)
+                    RenderPrivateMessages(firstNewMessage, replace);
             });
         }
 
-        private void RenderPrivateMessages()
+        private void RenderPrivateMessages(int firstMessage, bool clear)
         {
-            pmLog.Clear();
-            for (int i = 0; i < pmMessages.Count; i++)
+            if (clear) pmLog.Clear();
+            for (int i = firstMessage; i < pmMessages.Count; i++)
             {
                 Dictionary<string, object> message = pmMessages[i];
                 string date = JsonValue.String(message, "created_at");
@@ -1896,16 +2273,23 @@ namespace Tigrulya2000
         private void PresetChanged(object sender, EventArgs e)
         {
             int index = presetBox.SelectedIndex;
-            if (index < 0) return;
-            FillThemeFields(Preset(index));
-            ApplyTheme(Preset(index));
+            if (selectingPreset || index < 0 || index >= PresetCount) return;
+            Dictionary<string, object> theme = Preset(index);
+            FillThemeFields(theme);
+            ApplyTheme(theme);
         }
 
         private void ThemeFieldChanged(object sender, EventArgs e)
         {
             if (themeBoxes[0] == null) return;
             Dictionary<string, object> theme;
-            if (TryReadTheme(out theme)) ApplyTheme(theme);
+            if (selectingPreset) return;
+            if (TryReadTheme(out theme))
+            {
+                UpdatePresetSelection(theme);
+                ApplyTheme(theme);
+            }
+            else UpdatePresetSelection(null);
         }
 
         private bool TryReadTheme(out Dictionary<string, object> theme)
@@ -1922,8 +2306,33 @@ namespace Tigrulya2000
 
         private void FillThemeFields(Dictionary<string, object> theme)
         {
-            for (int i = 0; i < ThemeKeys.Length; i++)
-                themeBoxes[i].Text = JsonValue.String(theme, ThemeKeys[i]);
+            selectingPreset = true;
+            try
+            {
+                for (int i = 0; i < ThemeKeys.Length; i++)
+                    themeBoxes[i].Text = JsonValue.String(theme, ThemeKeys[i]);
+            }
+            finally { selectingPreset = false; }
+            UpdatePresetSelection(theme);
+        }
+
+        private void UpdatePresetSelection(Dictionary<string, object> theme)
+        {
+            int selection = PresetCount;
+            if (theme != null)
+            {
+                for (int index = 0; index < PresetCount; index++)
+                {
+                    Dictionary<string, object> preset = Preset(index);
+                    int i = 0;
+                    while (i < ThemeKeys.Length && String.Equals(JsonValue.String(theme, ThemeKeys[i]),
+                        JsonValue.String(preset, ThemeKeys[i]), StringComparison.OrdinalIgnoreCase)) i++;
+                    if (i == ThemeKeys.Length) { selection = index; break; }
+                }
+            }
+            selectingPreset = true;
+            try { presetBox.SelectedIndex = selection; }
+            finally { selectingPreset = false; }
         }
 
         private void SaveThemeClicked(object sender, EventArgs e)
@@ -1992,7 +2401,7 @@ namespace Tigrulya2000
                 pmLog.Font = IsAeroTheme()
                     ? new Font("Courier New", 9)
                     : new Font("Tahoma", 9);
-                RenderPrivateMessages();
+                RenderPrivateMessages(0, true);
             }
             for (int i = 0; i < themeBoxes.Length; i++)
             {
@@ -2018,12 +2427,17 @@ namespace Tigrulya2000
                     ApplyThemeToControls(child);
                     continue;
                 }
+                if (child == notificationHeading || child == themeHeading)
+                {
+                    ApplySettingsHeadingColors((Label)child);
+                    continue;
+                }
                 bool inputControl = child is TextBox || child is ListBox || child is ComboBox;
                 child.BackColor = inputControl
                     ? ThemeInputBackColor()
                     : ReadThemeColor("panel_bg", SystemColors.Control);
                 if (inputControl) child.ForeColor = ThemeInputForeColor();
-                if (child is Label || child is GroupBox)
+                if (child is Label || child is GroupBox || child is CheckBox)
                     child.ForeColor = ThemeLabelForeColor();
                 if (child is Button)
                 {
@@ -2209,6 +2623,7 @@ namespace Tigrulya2000
         private void LogoutClicked(object sender, EventArgs e)
         {
             string oldToken = token;
+            if (oldToken.Length == 0) return;
             sessionVersion++;
             chatBusy = false;
             chatSendBusy = false;
@@ -2221,11 +2636,13 @@ namespace Tigrulya2000
             refreshTimer.Stop();
             RunApi("POST", "/api/logout", MakeObject(), oldToken, delegate(ApiResult result)
             {
-                username = "";
-                profile = null;
-                BuildLogin();
-                ShowStatus("Вы вышли из аккаунта.");
+                if (!result.Ok && !IsAuthError(result) && !authBusy)
+                    ShowLoginError(new ApiResult("Вы вышли в клиенте, но сервер не подтвердил выход: " + result.Error));
             });
+            username = "";
+            profile = null;
+            BuildLogin();
+            if (loginMessage.Text.Length == 0) loginMessage.Text = "Вы вышли из аккаунта.";
         }
 
         private void HandleSessionError(ApiResult result)
@@ -2246,9 +2663,8 @@ namespace Tigrulya2000
                 chatSendBusy = false;
                 pmBusy = false;
                 pmSendBusy = false;
-                MessageBox.Show(this, "Сессия завершена. Войдите снова.", "Tigrulya2000",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
                 BuildLogin();
+                ShowLoginError(new ApiResult("Сессия завершена. Войдите снова."));
             }
             else ShowStatus(result.Error);
         }
@@ -2266,6 +2682,12 @@ namespace Tigrulya2000
 
         private void OnFormClosed(object sender, FormClosedEventArgs e)
         {
+            if (trayIcon != null)
+            {
+                trayIcon.Visible = false;
+                trayIcon.Dispose();
+                trayMenu.Dispose();
+            }
             chatTimer.Stop();
             pmTimer.Stop();
             refreshTimer.Stop();

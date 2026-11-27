@@ -38,7 +38,7 @@ namespace Tigrulya2000
 
         public bool Ok
         {
-            get { return Data != null && JsonValue.Bool(Data, "ok"); }
+            get { return StatusCode >= 200 && StatusCode < 300 && Data != null && JsonValue.Bool(Data, "ok"); }
         }
     }
 
@@ -125,6 +125,7 @@ namespace Tigrulya2000
                 request.Timeout = 15000;
                 request.ReadWriteTimeout = 15000;
                 request.KeepAlive = false;
+                request.AllowAutoRedirect = false;
                 request.UserAgent = "Tigrulya2000-Windows/1.0";
                 if (token.Length > 0) request.Headers["X-Session-Token"] = token;
                 if (body != null)
@@ -146,6 +147,9 @@ namespace Tigrulya2000
                 {
                     using (response) return ParseResponse(response);
                 }
+                if (exception.Status == WebExceptionStatus.SecureChannelFailure ||
+                    exception.Status == WebExceptionStatus.TrustFailure)
+                    return new ApiResult("Не удалось установить защищённое соединение. Проверьте сертификат и совместимость TLS с этой версией Windows.");
                 return new ApiResult(exception.Message);
             }
             catch (IOException exception)
@@ -178,20 +182,34 @@ namespace Tigrulya2000
         {
             try
             {
+                int statusCode = (int)response.StatusCode;
+                if (statusCode >= 300 && statusCode < 400)
+                    return new ApiResult("Сервер перенаправляет запрос. Укажите конечный адрес сервера.", statusCode);
                 Stream responseStream = response.GetResponseStream();
                 if (responseStream == null)
                     return new ApiResult("Сервер вернул пустой ответ.", (int)response.StatusCode);
                 using (Stream stream = responseStream)
                 using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    string text = reader.ReadToEnd();
+                    const int maxResponseLength = 4 * 1024 * 1024;
+                    StringBuilder text = new StringBuilder();
+                    char[] buffer = new char[4096];
+                    int count;
+                    while ((count = reader.Read(buffer, 0, buffer.Length)) != 0)
+                    {
+                        if (text.Length + count > maxResponseLength)
+                            return new ApiResult("Ответ сервера слишком большой.", statusCode);
+                        text.Append(buffer, 0, count);
+                    }
                     try
                     {
-                        Dictionary<string, object> data = JsonValue.Object(Json.Parse(text));
+                        Dictionary<string, object> data = JsonValue.Object(Json.Parse(text.ToString()));
                         if (data == null)
                             return new ApiResult("Сервер вернул ответ в неожиданном формате.", (int)response.StatusCode);
                         string error = JsonValue.String(data, "error");
-                        if (!JsonValue.Bool(data, "ok") && error.Length == 0)
+                        if (error.Length == 0 && (statusCode < 200 || statusCode >= 300))
+                            error = "Сервер вернул ошибку HTTP " + statusCode + ".";
+                        else if (!JsonValue.Bool(data, "ok") && error.Length == 0)
                             error = "Сервер отклонил запрос без описания ошибки.";
                         return new ApiResult(data, error, (int)response.StatusCode);
                     }

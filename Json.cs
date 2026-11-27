@@ -19,7 +19,7 @@ namespace Tigrulya2000
         public static object Parse(string value)
         {
             Json parser = new Json(value);
-            object result = parser.ReadValue();
+            object result = parser.ReadValue(0);
             parser.SkipWhitespace();
             if (parser.position != parser.text.Length)
                 throw new FormatException("Лишние данные после JSON.");
@@ -33,15 +33,16 @@ namespace Tigrulya2000
             return result.ToString();
         }
 
-        private object ReadValue()
+        private object ReadValue(int depth)
         {
+            if (depth > 64) throw new FormatException("Слишком большая глубина JSON.");
             SkipWhitespace();
             if (position >= text.Length)
                 throw new FormatException("Неожиданный конец JSON.");
 
             char ch = text[position];
-            if (ch == '{') return ReadObject();
-            if (ch == '[') return ReadArray();
+            if (ch == '{') return ReadObject(depth);
+            if (ch == '[') return ReadArray(depth);
             if (ch == '"') return ReadString();
             if (ch == 't') { ReadLiteral("true"); return true; }
             if (ch == 'f') { ReadLiteral("false"); return false; }
@@ -50,7 +51,7 @@ namespace Tigrulya2000
             throw new FormatException("Некорректный JSON.");
         }
 
-        private Dictionary<string, object> ReadObject()
+        private Dictionary<string, object> ReadObject(int depth)
         {
             Dictionary<string, object> result = new Dictionary<string, object>();
             position++;
@@ -65,14 +66,14 @@ namespace Tigrulya2000
                 string key = ReadString();
                 SkipWhitespace();
                 if (!Take(':')) throw new FormatException("Ожидалось двоеточие в JSON.");
-                result[key] = ReadValue();
+                result[key] = ReadValue(depth + 1);
                 SkipWhitespace();
                 if (Take('}')) return result;
                 if (!Take(',')) throw new FormatException("Ожидалась запятая в JSON.");
             }
         }
 
-        private ArrayList ReadArray()
+        private ArrayList ReadArray(int depth)
         {
             ArrayList result = new ArrayList();
             position++;
@@ -81,7 +82,7 @@ namespace Tigrulya2000
 
             while (true)
             {
-                result.Add(ReadValue());
+                result.Add(ReadValue(depth + 1));
                 SkipWhitespace();
                 if (Take(']')) return result;
                 if (!Take(',')) throw new FormatException("Ожидалась запятая в JSON.");
