@@ -116,22 +116,73 @@ namespace Tigrulya2000
             return normalized;
         }
 
+        public const int MaxAvatarUploadBytes = 2 * 1024 * 1024;
+        private const int MaxAvatarBytes = 32 * 1024;
+
+        public static bool IsAvatarPath(string path)
+        {
+            return path != null && System.Text.RegularExpressions.Regex.IsMatch(path, @"\A/api/profile/avatar/[a-f0-9]{32}\z");
+        }
+
+        public byte[] DownloadAvatar(string path)
+        {
+            if (!IsAvatarPath(path)) return null;
+            try
+            {
+                HttpWebRequest request = NewRequest("GET", path);
+                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                {
+                    if (response.StatusCode != HttpStatusCode.OK ||
+                        !String.Equals(response.ContentType, "image/jpeg", StringComparison.OrdinalIgnoreCase) ||
+                        response.ContentLength > MaxAvatarBytes) return null;
+                    using (Stream stream = response.GetResponseStream())
+                    using (MemoryStream buffer = new MemoryStream())
+                    {
+                        if (stream == null) return null;
+                        byte[] chunk = new byte[4096];
+                        int count;
+                        while ((count = stream.Read(chunk, 0, chunk.Length)) != 0)
+                        {
+                            if (buffer.Length + count > MaxAvatarBytes) return null;
+                            buffer.Write(chunk, 0, count);
+                        }
+                        return buffer.ToArray();
+                    }
+                }
+            }
+            catch (WebException exception) { if (exception.Response != null) exception.Response.Close(); }
+            catch (IOException) { }
+            catch (SecurityException) { }
+            return null;
+        }
+
+        private HttpWebRequest NewRequest(string method, string path)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(baseUrl + path);
+            request.Method = method;
+            request.Timeout = 15000;
+            request.ReadWriteTimeout = 15000;
+            request.KeepAlive = false;
+            request.AllowAutoRedirect = false;
+            request.UserAgent = "Tigrulya2000-Windows/1.0";
+            return request;
+        }
+
         public ApiResult Request(string method, string path, object body)
+        {
+            return Request(method, path, body, null, null);
+        }
+
+        public ApiResult Request(string method, string path, object body, byte[] upload, string mediaType)
         {
             try
             {
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(baseUrl + path);
-                request.Method = method;
-                request.Timeout = 15000;
-                request.ReadWriteTimeout = 15000;
-                request.KeepAlive = false;
-                request.AllowAutoRedirect = false;
-                request.UserAgent = "Tigrulya2000-Windows/1.0";
+                HttpWebRequest request = NewRequest(method, path);
                 if (token.Length > 0) request.Headers["X-Session-Token"] = token;
-                if (body != null)
+                if (upload != null || body != null)
                 {
-                    byte[] bytes = Encoding.UTF8.GetBytes(Json.Stringify(body));
-                    request.ContentType = "application/json; charset=utf-8";
+                    byte[] bytes = upload ?? Encoding.UTF8.GetBytes(Json.Stringify(body));
+                    request.ContentType = upload != null ? mediaType : "application/json; charset=utf-8";
                     request.ContentLength = bytes.Length;
                     using (Stream stream = request.GetRequestStream())
                         stream.Write(bytes, 0, bytes.Length);

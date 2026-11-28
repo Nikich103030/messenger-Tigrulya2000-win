@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -111,10 +112,13 @@ namespace Tigrulya2000
         private readonly List<Dictionary<string, object>> chatMessages = new List<Dictionary<string, object>>();
         private readonly List<int> chatMessageStarts = new List<int>();
         private readonly List<int> chatMessageEnds = new List<int>();
+        private readonly List<int> pmMessageStarts = new List<int>();
+        private readonly List<int> pmMessageEnds = new List<int>();
         private readonly List<Dictionary<string, object>> pmMessages = new List<Dictionary<string, object>>();
         private readonly System.Windows.Forms.Timer chatTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer pmTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer refreshTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer statusTimer = new System.Windows.Forms.Timer();
         private long lastChatId;
         private long lastPmId;
         private int pmUserId;
@@ -133,6 +137,7 @@ namespace Tigrulya2000
         private long contextChatMessageId;
         private int sessionVersion;
         private Dictionary<string, object> replyTo;
+        private Dictionary<string, object> pmReplyTo;
         private Dictionary<string, object> foundProfile;
         private string foundPin = "";
         private int pinSearchVersion;
@@ -185,6 +190,42 @@ namespace Tigrulya2000
         private TextBox profileStatus;
         private TextBox profileAbout;
         private Label profileIdentity;
+        private Label profilePin;
+        private PictureBox profileAvatar;
+        private Label profileAvatarPlaceholder;
+        private Button profileAvatarUpload;
+        private Button profileAvatarDelete;
+        private bool profileAvatarBusy;
+        private string shownAvatarPath = "";
+        private int avatarImageVersion;
+        private Label profilePresence;
+        private Label profileStatusSummary;
+        private Label profileBirthSummary;
+        private Label profileAboutSummary;
+        private bool profilePageResizing;
+        private TextBox profileBirthDate;
+        private CheckBox profileShowPin;
+        private TableLayoutPanel profileEditor;
+        private LinkLabel profileEditLink;
+        private LinkLabel profilePmLink;
+        private int profilePmUserId;
+        private bool profileEditing;
+        private ListBox profilePosts;
+        private TextBox profilePostText;
+        private TextBox profilePostInput;
+        private Button profilePostButton;
+        private ContextMenu profilePostMenu;
+        private Button profilePostRestore;
+        private readonly Stack<string> deletedProfilePosts = new Stack<string>();
+        private int profileUndoVersion;
+        private Button profileSaveButton;
+        private Button ownProfileButton;
+        private TableLayoutPanel profileLayout;
+        private bool viewingFriendProfile;
+        private bool profilePostBusy;
+        private int profileViewVersion;
+        private int profileOpenVersion;
+        private Button friendProfileButton;
         private ComboBox presetBox;
         private Label presetLabel;
         private readonly TextBox[] themeBoxes = new TextBox[13];
@@ -225,6 +266,13 @@ namespace Tigrulya2000
             pmTimer.Tick += new EventHandler(PollPrivateMessages);
             refreshTimer.Interval = 10000;
             refreshTimer.Tick += new EventHandler(RefreshAccountData);
+            statusTimer.Interval = 3000;
+            statusTimer.Tick += delegate
+            {
+                statusTimer.Stop();
+                if (appStatus != null) ShowStatus("");
+            };
+            Disposed += delegate { statusTimer.Dispose(); };
             FormClosed += new FormClosedEventHandler(OnFormClosed);
         }
 
@@ -339,25 +387,25 @@ namespace Tigrulya2000
             if (tabs == null) return;
             if (target == "chat")
                 tabs.SelectedIndex = 0;
-            else if (target == "pm")
-            {
-                tabs.SelectedIndex = 2;
-                if (userId > 0 && pmFriendsList != null)
-                {
-                    for (int i = 0; i < pmFriendsList.Items.Count; i++)
-                    {
-                        FriendItem friend = pmFriendsList.Items[i] as FriendItem;
-                        if (friend != null && friend.Id == userId)
-                        {
-                            pmFriendsList.SelectedIndex = i;
-                            break;
-                        }
-                    }
-                }
-            }
+            else if (target == "pm") OpenPrivateConversation(userId);
             else if (target == "friends") tabs.SelectedIndex = 1;
             pendingNotificationTarget = "";
             pendingNotificationUserId = 0;
+        }
+
+        private void OpenPrivateConversation(int userId)
+        {
+            tabs.SelectedIndex = 2;
+            if (userId <= 0 || pmFriendsList == null) return;
+            for (int i = 0; i < pmFriendsList.Items.Count; i++)
+            {
+                FriendItem friend = pmFriendsList.Items[i] as FriendItem;
+                if (friend != null && friend.Id == userId)
+                {
+                    pmFriendsList.SelectedIndex = i;
+                    break;
+                }
+            }
         }
 
         private string LoadServerUrl()
@@ -516,6 +564,9 @@ namespace Tigrulya2000
             workspaceHeader = null;
             logoutButton = null;
             fullScreenButton = null;
+            statusTimer.Stop();
+            profileUndoVersion++;
+            deletedProfilePosts.Clear();
             appStatus = null;
             while (Controls.Count > 0) Controls[0].Dispose();
             if (chatContextMenu != null)
@@ -794,6 +845,9 @@ namespace Tigrulya2000
             chatSendBusy = false;
             pmBusy = false;
             pmSendBusy = false;
+            profilePostBusy = false;
+            profileAvatarBusy = false;
+            shownAvatarPath = "";
             refreshBusy = false;
             token = JsonValue.String(result.Data, "token");
             username = JsonValue.String(result.Data, "username");
@@ -812,8 +866,11 @@ namespace Tigrulya2000
             replyTo = null;
             contextChatMessageId = 0;
             pmMessages.Clear();
+            pmMessageStarts.Clear();
+            pmMessageEnds.Clear();
             lastPmId = 0;
             pmUserId = 0;
+            pmReplyTo = null;
             pmUsername = "";
             foundProfile = null;
             foundPin = "";
@@ -879,7 +936,7 @@ namespace Tigrulya2000
             BuildSettingsTab();
 
             appStatus = new Label();
-            appStatus.Text = "Подключено к " + serverUrl;
+            ShowStatus("");
             appStatus.BorderStyle = BorderStyle.Fixed3D;
             appStatus.Dock = DockStyle.Fill;
             appStatus.Margin = Padding.Empty;
@@ -1101,6 +1158,11 @@ namespace Tigrulya2000
             friendsSearchGroup.Controls.Add(searchAction);
 
             AddListGroup(page, "Друзья", 0, 0, 100, 100, out friendsList);
+            friendsList.DoubleClick += new EventHandler(FriendProfileDoubleClicked);
+            friendProfileButton = new Button();
+            friendProfileButton.Text = "Профиль";
+            friendProfileButton.Click += new EventHandler(FriendProfileDoubleClicked);
+            page.Controls.Add(friendProfileButton);
             AddListGroup(page, "Входящие заявки", 0, 0, 100, 100, out incomingList);
             AddListGroup(page, "Исходящие заявки", 0, 0, 100, 100, out outgoingList);
 
@@ -1170,7 +1232,9 @@ namespace Tigrulya2000
             int actionWidth = Math.Max(64, (columnWidth - 8) / 2);
             acceptRequestButton.SetBounds(right + scroll.X, actionTop + scroll.Y, actionWidth, 27);
             declineRequestButton.SetBounds(right + actionWidth + 8 + scroll.X, actionTop + scroll.Y, actionWidth, 27);
-            removeFriendButton.SetBounds(left + scroll.X, actionTop + scroll.Y, Math.Min(160, columnWidth), 27);
+            friendProfileButton.SetBounds(left + scroll.X, actionTop + scroll.Y, actionWidth, 27);
+            removeFriendButton.SetBounds(left + actionWidth + 8 + scroll.X, actionTop + scroll.Y, actionWidth, 27);
+            removeFriendButton.Text = "Удалить";
 
             Control outgoingGroup = outgoingList.Parent;
             outgoingGroup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
@@ -1232,6 +1296,7 @@ namespace Tigrulya2000
             pmLog.KeyDown += new KeyEventHandler(ChatLogKeyDown);
             pmLog.KeyUp += new KeyEventHandler(ChatLogKeyUp);
             pmLog.MouseLeave += new EventHandler(ChatLogMouseLeave);
+            pmLog.ContextMenu = chatContextMenu;
             conversation.Controls.Add(pmLog, 0, 1);
 
             TableLayoutPanel inputRow = new TableLayoutPanel();
@@ -1261,56 +1326,303 @@ namespace Tigrulya2000
         {
             TabPage page = NewTab("Профиль");
             TableLayoutPanel layout = new TableLayoutPanel();
-            layout.Dock = DockStyle.Fill;
             layout.Margin = Padding.Empty;
             layout.Padding = new Padding(12);
             layout.ColumnCount = 1;
-            layout.RowCount = 6;
+            profileLayout = layout;
+            layout.RowCount = 10;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 134));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            page.AutoScroll = true;
+            layout.Dock = DockStyle.Top;
             page.Controls.Add(layout);
 
-            profileIdentity = new Label();
-            profileIdentity.AutoEllipsis = true;
+            profileIdentity = NewSettingsHeading("");
+            profileIdentity.Font = new Font(Font.FontFamily, 14, FontStyle.Bold);
             profileIdentity.Dock = DockStyle.Fill;
             profileIdentity.Margin = Padding.Empty;
-            layout.Controls.Add(profileIdentity, 0, 0);
+            TableLayoutPanel header = new TableLayoutPanel();
+            header.Dock = DockStyle.Fill;
+            header.Margin = Padding.Empty;
+            header.ColumnCount = 3;
+            header.RowCount = 3;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+            header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(header, 0, 0);
+            header.Controls.Add(profileIdentity, 1, 0);
+            Panel avatarFrame = new Panel();
+            avatarFrame.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            avatarFrame.Size = new Size(130, 130);
+            avatarFrame.Margin = Padding.Empty;
+            avatarFrame.BorderStyle = BorderStyle.FixedSingle;
+            header.Controls.Add(avatarFrame, 0, 0);
+            header.SetRowSpan(avatarFrame, 3);
+            profileAvatar = new PictureBox();
+            profileAvatar.Dock = DockStyle.Fill;
+            profileAvatar.SizeMode = PictureBoxSizeMode.Zoom;
+            profileAvatar.AccessibleName = "Аватар профиля";
+            profileAvatar.Disposed += delegate(object sender, EventArgs args)
+            {
+                PictureBox box = (PictureBox)sender;
+                if (box.Image != null) box.Image.Dispose();
+            };
+            avatarFrame.Controls.Add(profileAvatar);
+            profileAvatarPlaceholder = new Label();
+            profileAvatarPlaceholder.Text = "?";
+            profileAvatarPlaceholder.AccessibleName = "Аватар не установлен";
+            profileAvatarPlaceholder.Font = new Font(Font.FontFamily, 35, FontStyle.Bold);
+            profileAvatarPlaceholder.BackColor = Color.FromArgb(200, 200, 200);
+            profileAvatarPlaceholder.ForeColor = Color.FromArgb(80, 80, 80);
+            profileAvatarPlaceholder.TextAlign = ContentAlignment.MiddleCenter;
+            profileAvatarPlaceholder.Dock = DockStyle.Fill;
+            avatarFrame.Controls.Add(profileAvatarPlaceholder);
+            profileAvatarPlaceholder.BringToFront();
+            profilePin = NewSettingsHeading("");
+            profilePin.Font = profileIdentity.Font;
+            profilePin.TextAlign = ContentAlignment.MiddleRight;
+            profilePin.Dock = DockStyle.Fill;
+            profilePin.Margin = Padding.Empty;
+            header.Controls.Add(profilePin, 2, 0);
+            FlowLayoutPanel avatarActions = new FlowLayoutPanel();
+            avatarActions.Dock = DockStyle.Fill;
+            avatarActions.Margin = Padding.Empty;
+            avatarActions.WrapContents = false;
+            profileAvatarUpload = new Button();
+            profileAvatarUpload.Text = "Загрузить фото";
+            profileAvatarUpload.Size = new Size(125, 27);
+            profileAvatarUpload.Enabled = false;
+            profileAvatarUpload.Click += new EventHandler(UploadAvatarClicked);
+            avatarActions.Controls.Add(profileAvatarUpload);
+            profileAvatarDelete = new Button();
+            profileAvatarDelete.Text = "Убрать фото";
+            profileAvatarDelete.Size = new Size(110, 27);
+            profileAvatarDelete.Enabled = false;
+            profileAvatarDelete.Click += new EventHandler(DeleteAvatarClicked);
+            avatarActions.Controls.Add(profileAvatarDelete);
+            profilePresence = new Label();
+            profilePresence.Dock = DockStyle.Fill;
+            profilePresence.TextAlign = ContentAlignment.MiddleLeft;
+            profilePresence.Font = new Font(Font.FontFamily, 9, FontStyle.Regular);
+            header.Controls.Add(profilePresence, 1, 1);
+            profileStatusSummary = new Label();
+            profileStatusSummary.Dock = DockStyle.Fill;
+            profileStatusSummary.TextAlign = ContentAlignment.TopLeft;
+            profileStatusSummary.AutoEllipsis = true;
+            header.Controls.Add(profileStatusSummary, 1, 2);
+            profileBirthSummary = new Label();
+            profileBirthSummary.Dock = DockStyle.Fill;
+            profileBirthSummary.TextAlign = ContentAlignment.MiddleLeft;
+            layout.Controls.Add(profileBirthSummary, 0, 1);
+            Label aboutHeading = NewSettingsHeading("О себе");
+            aboutHeading.Name = "profileAboutHeading";
+            aboutHeading.Dock = DockStyle.Fill;
+            layout.Controls.Add(aboutHeading, 0, 2);
+            profileAboutSummary = new Label();
+            profileAboutSummary.UseMnemonic = false;
+            profileAboutSummary.Dock = DockStyle.Fill;
+            profileAboutSummary.Margin = new Padding(3, 3, 3, 4);
+            layout.Controls.Add(profileAboutSummary, 0, 3);
+            profileEditLink = new LinkLabel();
+            profileEditLink.Text = "Редактировать профиль";
+            profileEditLink.AutoSize = true;
+            profileEditLink.LinkClicked += delegate { SetProfileEditing(!profileEditing); };
+            profileEditLink.Visible = false;
+            FlowLayoutPanel profileLinks = new FlowLayoutPanel();
+            profileLinks.Dock = DockStyle.Fill;
+            profileLinks.Margin = Padding.Empty;
+            profileLinks.Controls.Add(profileEditLink);
+            profilePmLink = new LinkLabel();
+            profilePmLink.Text = "Написать в ЛС";
+            profilePmLink.AutoSize = true;
+            profilePmLink.Visible = false;
+            profilePmLink.LinkClicked += delegate { OpenPrivateConversation(profilePmUserId); };
+            profileLinks.Controls.Add(profilePmLink);
+            layout.Controls.Add(profileLinks, 0, 4);
+            profileEditor = new TableLayoutPanel();
+            profileEditor.Dock = DockStyle.Fill;
+            profileEditor.Margin = Padding.Empty;
+            profileEditor.ColumnCount = 1;
+            profileEditor.RowCount = 9;
+            profileEditor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            int[] editorRows = { 34, 20, 27, 20, 27, 20, 63, 27, 34 };
+            foreach (int height in editorRows)
+                profileEditor.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            profileEditor.Controls.Add(avatarActions, 0, 0);
+            layout.Controls.Add(profileEditor, 0, 5);
+            profileEditor.Visible = false;
             Label statusLabel = new Label();
             statusLabel.Text = "Статус (до 64 символов):";
             statusLabel.TextAlign = ContentAlignment.BottomLeft;
             statusLabel.Dock = DockStyle.Fill;
             statusLabel.Margin = Padding.Empty;
-            layout.Controls.Add(statusLabel, 0, 1);
+            profileEditor.Controls.Add(statusLabel, 0, 1);
             profileStatus = new TextBox();
             profileStatus.MaxLength = 64;
             profileStatus.Dock = DockStyle.Fill;
             profileStatus.Margin = new Padding(0, 2, 0, 4);
-            layout.Controls.Add(profileStatus, 0, 2);
+            profileEditor.Controls.Add(profileStatus, 0, 2);
+            Label birthLabel = new Label();
+            birthLabel.Text = "Дата рождения (ДД.ММ.ГГГГ, необязательно; видно друзьям):";
+            birthLabel.Dock = DockStyle.Fill;
+            profileEditor.Controls.Add(birthLabel, 0, 3);
+            profileBirthDate = new TextBox();
+            profileBirthDate.MaxLength = 10;
+            profileBirthDate.Width = 120;
+            profileBirthDate.AccessibleName = "Дата рождения (ДД.ММ.ГГГГ)";
+            profileEditor.Controls.Add(profileBirthDate, 0, 4);
             Label aboutLabel = new Label();
             aboutLabel.Text = "О себе (до 300 символов):";
             aboutLabel.TextAlign = ContentAlignment.BottomLeft;
             aboutLabel.Dock = DockStyle.Fill;
             aboutLabel.Margin = Padding.Empty;
-            layout.Controls.Add(aboutLabel, 0, 3);
+            profileEditor.Controls.Add(aboutLabel, 0, 5);
             profileAbout = new TextBox();
             profileAbout.Multiline = true;
             profileAbout.MaxLength = 300;
             profileAbout.ScrollBars = ScrollBars.Vertical;
             profileAbout.Dock = DockStyle.Fill;
             profileAbout.Margin = new Padding(0, 2, 0, 6);
-            layout.Controls.Add(profileAbout, 0, 4);
-            Button save = new Button();
-            save.Text = "Сохранить профиль";
-            save.Dock = DockStyle.Left;
-            save.Width = 150;
-            save.Margin = Padding.Empty;
-            save.Click += new EventHandler(SaveProfileClicked);
-            layout.Controls.Add(save, 0, 5);
+            profileEditor.Controls.Add(profileAbout, 0, 6);
+            profileShowPin = new CheckBox();
+            profileShowPin.Text = "Показывать мой PIN другим пользователям";
+            profileShowPin.AutoSize = true;
+            profileEditor.Controls.Add(profileShowPin, 0, 7);
+            profileSaveButton = new Button();
+            profileSaveButton.Text = "Сохранить профиль";
+            profileSaveButton.Size = new Size(155, 27);
+            profileSaveButton.Click += new EventHandler(SaveProfileClicked);
+            profileEditor.Controls.Add(profileSaveButton, 0, 8);
+            Label postsLabel = NewSettingsHeading("Посты профиля");
+            postsLabel.Dock = DockStyle.Fill;
+            postsLabel.Margin = new Padding(0, 2, 0, 2);
+            postsLabel.Name = "profilePostsHeading";
+            layout.Controls.Add(postsLabel, 0, 6);
+            TableLayoutPanel feed = new TableLayoutPanel();
+            feed.Dock = DockStyle.Fill;
+            feed.Margin = Padding.Empty;
+            feed.ColumnCount = 2;
+            feed.RowCount = 1;
+            feed.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));
+            feed.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 64));
+            feed.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            profilePosts = new ListBox();
+            profilePosts.IntegralHeight = false;
+            profilePosts.Dock = DockStyle.Fill;
+            profilePosts.SelectedIndexChanged += new EventHandler(ProfilePostSelected);
+            ContextMenu postMenu = new ContextMenu();
+            postMenu.MenuItems.Add(new MenuItem("Удалить пост", new EventHandler(DeleteProfilePostClicked)));
+            profilePostMenu = postMenu;
+            profilePosts.Disposed += delegate { postMenu.Dispose(); };
+            profilePosts.MouseUp += new MouseEventHandler(ProfilePostsMouseUp);
+            feed.Controls.Add(profilePosts, 0, 0);
+            profilePostText = new TextBox();
+            profilePostText.Multiline = true;
+            profilePostText.ReadOnly = true;
+            profilePostText.ScrollBars = ScrollBars.Vertical;
+            profilePostText.Dock = DockStyle.Fill;
+            feed.Controls.Add(profilePostText, 1, 0);
+            layout.Controls.Add(feed, 0, 7);
+            TableLayoutPanel postRow = new TableLayoutPanel();
+            postRow.Dock = DockStyle.Fill;
+            postRow.Margin = Padding.Empty;
+            postRow.ColumnCount = 2;
+            postRow.RowCount = 1;
+            postRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            postRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            postRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+            profilePostInput = new TextBox();
+            profilePostInput.MaxLength = 1000;
+            profilePostInput.Multiline = true;
+            profilePostInput.ScrollBars = ScrollBars.Vertical;
+            profilePostInput.AccessibleName = "Текст нового поста (до 1000 символов)";
+            profilePostInput.Dock = DockStyle.Fill;
+            postRow.Controls.Add(profilePostInput, 0, 0);
+            profilePostButton = new Button();
+            profilePostButton.Text = "Опубликовать";
+            profilePostButton.Dock = DockStyle.Fill;
+            profilePostButton.Click += new EventHandler(PublishProfilePostClicked);
+            postRow.Controls.Add(profilePostButton, 1, 0);
+            layout.Controls.Add(postRow, 0, 8);
+            FlowLayoutPanel actions = new FlowLayoutPanel();
+            actions.Dock = DockStyle.Fill;
+            actions.Margin = Padding.Empty;
+            actions.WrapContents = false;
+            ownProfileButton = new Button();
+            ownProfileButton.Text = "К моему профилю";
+            ownProfileButton.Size = new Size(145, 27);
+            ownProfileButton.Visible = false;
+            ownProfileButton.Click += delegate
+            {
+                profileOpenVersion++;
+                if (profile != null) LoadProfileFields();
+            };
+            actions.Controls.Add(ownProfileButton);
+            profilePostRestore = new Button();
+            profilePostRestore.Text = "Восстановить пост";
+            profilePostRestore.Size = new Size(185, 27);
+            profilePostRestore.Visible = false;
+            profilePostRestore.Click += new EventHandler(RestoreProfilePostClicked);
+            actions.Controls.Add(profilePostRestore);
+            tabs.SelectedIndexChanged += delegate(object sender, EventArgs args)
+            {
+                TabControl control = (TabControl)sender;
+                if (!control.Disposing && !control.IsDisposed && control.SelectedTab != page)
+                    ClearProfilePostUndo();
+            };
+            profilePostButton.Enabled = false;
+            layout.Controls.Add(actions, 0, 9);
+            page.Resize += new EventHandler(ProfilePageResized);
+            ProfilePageResized(page, EventArgs.Empty);
+        }
+
+        private void ProfilePageResized(object sender, EventArgs e)
+        {
+            TabPage page = (TabPage)sender;
+            if (profilePageResizing) return;
+            profilePageResizing = true;
+            try
+            {
+                int scrollbar = SystemInformation.VerticalScrollBarWidth;
+                int width = page.Width;
+                int minimumHeight = MeasureProfileHeight(width);
+                if (minimumHeight > page.Height)
+                {
+                    width = Math.Max(0, width - scrollbar);
+                    minimumHeight = MeasureProfileHeight(width);
+                }
+                page.SuspendLayout();
+                try
+                {
+                    profileLayout.Height = Math.Max(page.Height, minimumHeight);
+                    page.AutoScrollMinSize = new Size(0, minimumHeight);
+                }
+                finally { page.ResumeLayout(true); }
+            }
+            finally { profilePageResizing = false; }
+        }
+
+        private int MeasureProfileHeight(int width)
+        {
+            int textWidth = Math.Max(1, width - profileLayout.Padding.Horizontal - profileAboutSummary.Margin.Horizontal);
+            int textHeight = profileAboutSummary.GetPreferredSize(new Size(textWidth, 0)).Height;
+            profileLayout.RowStyles[3].Height = textHeight + profileAboutSummary.Margin.Vertical;
+            int minimumHeight = profileLayout.Padding.Vertical + 100;
+            foreach (RowStyle row in profileLayout.RowStyles)
+                if (row.SizeType == SizeType.Absolute) minimumHeight += (int)row.Height;
+            return minimumHeight;
         }
 
         private Label NewSettingsHeading(string text)
@@ -1569,11 +1881,17 @@ namespace Tigrulya2000
 
         private void RunApi(string method, string path, object body, string sessionToken, ApiCallback callback)
         {
+            RunApi(method, path, body, sessionToken, callback, null, null);
+        }
+
+        private void RunApi(string method, string path, object body, string sessionToken,
+            ApiCallback callback, byte[] upload, string mediaType)
+        {
             string url = serverUrl;
             int requestSessionVersion = sessionVersion;
             ThreadPool.QueueUserWorkItem(delegate(object state)
             {
-                ApiResult result = new ApiClient(url, sessionToken).Request(method, path, body);
+                ApiResult result = new ApiClient(url, sessionToken).Request(method, path, body, upload, mediaType);
                 if (IsDisposed || !IsHandleCreated) return;
                 try
                 {
@@ -1720,16 +2038,23 @@ namespace Tigrulya2000
                 if (link != null) OpenChatLink(link);
                 return;
             }
-            if (log != chatLog || e.Button != MouseButtons.Right) return;
-            int character = chatLog.GetCharIndexFromPosition(e.Location);
-            contextChatMessageId = 0;
-            for (int i = 0; i < chatMessageStarts.Count; i++)
+            if (e.Button != MouseButtons.Right) return;
+            int character = log.GetCharIndexFromPosition(e.Location);
+            if (log == chatLog)
             {
-                if (character >= chatMessageStarts[i] && character < chatMessageEnds[i])
-                {
-                    contextChatMessageId = LongValue(JsonValue.Get(chatMessages[i], "id"));
-                    return;
-                }
+                pmReplyTo = null;
+                contextChatMessageId = 0;
+                for (int i = 0; i < chatMessageStarts.Count; i++)
+                    if (character >= chatMessageStarts[i] && character < chatMessageEnds[i])
+                    { contextChatMessageId = LongValue(JsonValue.Get(chatMessages[i], "id")); return; }
+            }
+            else if (log == pmLog)
+            {
+                contextChatMessageId = 0;
+                pmReplyTo = null;
+                for (int i = 0; i < pmMessageStarts.Count; i++)
+                    if (character >= pmMessageStarts[i] && character < pmMessageEnds[i])
+                    { contextChatMessageId = LongValue(JsonValue.Get(pmMessages[i], "id")); pmReplyTo = pmMessages[i]; return; }
             }
         }
 
@@ -1780,12 +2105,22 @@ namespace Tigrulya2000
 
         private void ChatContextMenuPopup(object sender, EventArgs e)
         {
-            replyToMessageMenuItem.Enabled = FindChatMessage(contextChatMessageId) != null;
-            copyChatSelectionMenuItem.Enabled = chatLog.SelectionLength > 0;
+            bool privateMessage = pmLog != null && pmLog.Focused;
+            replyToMessageMenuItem.Enabled = privateMessage ? pmReplyTo != null :
+                FindChatMessage(contextChatMessageId) != null;
+            copyChatSelectionMenuItem.Enabled = (privateMessage ? pmLog : chatLog).SelectionLength > 0;
         }
 
         private void ReplyToContextMessageClicked(object sender, EventArgs e)
         {
+            if (pmLog != null && pmLog.Focused && pmReplyTo != null)
+            {
+                pmInput.Text = "";
+                pmTitle.Text = "Ответ на <" + JsonValue.String(pmReplyTo, "from_username") + ">: " +
+                    TrimPreview(OneLine(JsonValue.String(pmReplyTo, "content")), 68);
+                pmInput.Focus();
+                return;
+            }
             replyTo = FindChatMessage(contextChatMessageId);
             if (replyTo == null) return;
             replyLabel.Text = "Ответ на <" + JsonValue.String(replyTo, "username") + ">: " +
@@ -1795,7 +2130,8 @@ namespace Tigrulya2000
 
         private void CopyChatSelectionClicked(object sender, EventArgs e)
         {
-            if (chatLog.SelectionLength > 0) chatLog.Copy();
+            RichTextBox log = chatContextMenu.SourceControl as RichTextBox;
+            if (log != null && log.SelectionLength > 0) log.Copy();
         }
 
         private static string LinkAtPosition(RichTextBox log, Point location)
@@ -2016,8 +2352,9 @@ namespace Tigrulya2000
         private void DisplayFoundProfile()
         {
             if (foundProfile == null) return;
+            string visiblePin = JsonValue.String(foundProfile, "pin");
             searchResult.Text = JsonValue.String(foundProfile, "username") +
-                " · PIN " + (JsonValue.Bool(foundProfile, "is_self") ? JsonValue.String(foundProfile, "pin") : "********") +
+                " · PIN " + (visiblePin.Length > 0 ? visiblePin : "********") +
                 Environment.NewLine + "Статус: " + JsonValue.String(foundProfile, "status") +
                 Environment.NewLine + "Онлайн: " + (JsonValue.Bool(foundProfile, "online") ? "да" : "нет") +
                 Environment.NewLine + JsonValue.String(foundProfile, "about");
@@ -2129,11 +2466,14 @@ namespace Tigrulya2000
         {
             if (updatingFriends) return;
             FriendItem selected = pmFriendsList.SelectedItem as FriendItem;
+            pmReplyTo = null;
             if (selected == null)
             {
                 pmUserId = 0;
                 pmUsername = "";
                 pmMessages.Clear();
+                pmMessageStarts.Clear();
+                pmMessageEnds.Clear();
                 lastPmId = 0;
                 pmTitle.Text = "Выберите друга слева";
                 pmLog.Clear();
@@ -2144,6 +2484,8 @@ namespace Tigrulya2000
             pmUsername = selected.Name;
             pmTitle.Text = "Личные сообщения: " + pmUsername;
             pmMessages.Clear();
+            pmMessageStarts.Clear();
+            pmMessageEnds.Clear();
             lastPmId = 0;
             pmLog.Clear();
             pmTimer.Stop();
@@ -2174,7 +2516,13 @@ namespace Tigrulya2000
                 if (!result.Ok) { ShowStatus(result.Error); return; }
                 ArrayListCompat messages = JsonValue.Array(JsonValue.Get(result.Data, "messages"));
                 if (messages == null) { ShowStatus("Сервер вернул список личных сообщений в неожиданном формате."); return; }
-                if (replace) { pmMessages.Clear(); lastPmId = 0; }
+                if (replace)
+                {
+                    pmMessages.Clear();
+                    pmMessageStarts.Clear();
+                    pmMessageEnds.Clear();
+                    lastPmId = 0;
+                }
                 int firstNewMessage = pmMessages.Count;
                 for (int i = 0; i < messages.Count; i++)
                 {
@@ -2192,10 +2540,16 @@ namespace Tigrulya2000
 
         private void RenderPrivateMessages(int firstMessage, bool clear)
         {
-            if (clear) pmLog.Clear();
+            if (clear)
+            {
+                pmLog.Clear();
+                pmMessageStarts.Clear();
+                pmMessageEnds.Clear();
+            }
             for (int i = firstMessage; i < pmMessages.Count; i++)
             {
                 Dictionary<string, object> message = pmMessages[i];
+                pmMessageStarts.Add(pmLog.TextLength);
                 string date = JsonValue.String(message, "created_at");
                 string time = date.Length >= 16 ? date.Substring(11, 5) : "--:--";
                 bool mine = JsonValue.Int(message, "from_user_id") == JsonValue.Int(profile, "id");
@@ -2205,8 +2559,14 @@ namespace Tigrulya2000
                     mine ? Color.FromArgb(0, 51, 153) : ReadThemeColor("chat_user", Color.FromArgb(0, 51, 153)));
                 AppendChatContent(pmLog, OneLine(JsonValue.String(message, "content")),
                     ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+                object reply = JsonValue.Get(message, "reply_to");
+                if (reply != null)
+                    AppendChatText(pmLog, " (ответ <" + JsonValue.String(reply, "username") + ">: " +
+                        TrimPreview(OneLine(JsonValue.String(reply, "content")), 64) + ")",
+                        IsAeroTheme() ? Color.FromArgb(164, 220, 239) : Color.Gray);
                 AppendChatText(pmLog, Environment.NewLine,
                     ReadThemeColor("chat_text", Color.FromArgb(32, 32, 32)));
+                pmMessageEnds.Add(pmLog.TextLength);
             }
             pmLog.SelectionStart = pmLog.TextLength;
             pmLog.ScrollToCaret();
@@ -2233,6 +2593,7 @@ namespace Tigrulya2000
             Dictionary<string, object> body = MakeObject();
             body["to_user_id"] = recipientId;
             body["content"] = content;
+            if (pmReplyTo != null) body["reply_to_id"] = LongValue(JsonValue.Get(pmReplyTo, "id"));
             RunApi("POST", "/api/pm", body, token, delegate(ApiResult result)
             {
                 pmSendBusy = false;
@@ -2241,31 +2602,406 @@ namespace Tigrulya2000
                 if (pmUserId == recipientId)
                 {
                     pmInput.Clear();
+                    pmReplyTo = null;
+                    pmTitle.Text = "Личные сообщения: " + pmUsername;
                     LoadPrivateMessages(false);
                     pmInput.Focus();
                 }
             });
         }
 
+        private void ShowAvatar(string path)
+        {
+            if (!ApiClient.IsAvatarPath(path)) path = "";
+            UpdateAvatarActions(path);
+            if (path == shownAvatarPath && profileAvatar.Image != null) return;
+            shownAvatarPath = path;
+            int version = ++avatarImageVersion;
+            SetAvatarImage(null);
+            if (path.Length == 0 || !IsHandleCreated) return;
+            string url = serverUrl;
+            int currentSession = sessionVersion;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                byte[] bytes = new ApiClient(url, "").DownloadAvatar(path);
+                if (bytes == null || IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed || currentSession != sessionVersion || version != avatarImageVersion) return;
+                        try
+                        {
+                            using (MemoryStream stream = new MemoryStream(bytes, false))
+                            using (Image image = Image.FromStream(stream, false, true))
+                            {
+                                if (image.RawFormat.Guid == ImageFormat.Jpeg.Guid && image.Width == 128 && image.Height == 128)
+                                    SetAvatarImage(new Bitmap(image));
+                            }
+                        }
+                        catch (ArgumentException) { }
+                        catch (System.Runtime.InteropServices.ExternalException) { }
+                        catch (OutOfMemoryException) { }
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private void SetAvatarImage(Image image)
+        {
+            Image previous = profileAvatar.Image;
+            profileAvatar.Image = image;
+            if (previous != null) previous.Dispose();
+            profileAvatarPlaceholder.Visible = image == null;
+        }
+
+        private void UpdateAvatarActions(string path)
+        {
+            profileAvatarUpload.Text = ApiClient.IsAvatarPath(path) ? "Заменить фото" : "Загрузить фото";
+            profileAvatarUpload.Enabled = !viewingFriendProfile && !profileAvatarBusy && profile != null;
+            profileAvatarDelete.Enabled = profileAvatarUpload.Enabled && ApiClient.IsAvatarPath(path);
+        }
+
+        private void UploadAvatarClicked(object sender, EventArgs e)
+        {
+            if (viewingFriendProfile || profileAvatarBusy || profile == null) return;
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Загрузить аватар (до 2 МБ)";
+                dialog.Filter = "Изображения JPEG и PNG|*.jpg;*.jpeg;*.png";
+                dialog.RestoreDirectory = true;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    byte[] bytes;
+                    using (FileStream stream = File.OpenRead(dialog.FileName))
+                    {
+                        if (stream.Length == 0 || stream.Length > ApiClient.MaxAvatarUploadBytes)
+                        {
+                            ShowStatus("Размер файла должен быть от 1 байта до 2 МБ.");
+                            return;
+                        }
+                        bytes = new byte[(int)stream.Length];
+                        int offset = 0;
+                        while (offset < bytes.Length)
+                        {
+                            int count = stream.Read(bytes, offset, bytes.Length - offset);
+                            if (count == 0) throw new IOException("Файл изменился при чтении.");
+                            offset += count;
+                        }
+                    }
+                    string mediaType;
+                    if (bytes.Length >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255)
+                        mediaType = "image/jpeg";
+                    else if (bytes.Length >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 &&
+                        bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10)
+                        mediaType = "image/png";
+                    else { ShowStatus("Выберите изображение JPEG или PNG."); return; }
+                    ChangeAvatar("PUT", bytes, mediaType);
+                }
+                catch (IOException exception) { ShowStatus(exception.Message); }
+                catch (UnauthorizedAccessException exception) { ShowStatus(exception.Message); }
+                catch (SecurityException exception) { ShowStatus(exception.Message); }
+            }
+        }
+
+        private void DeleteAvatarClicked(object sender, EventArgs e)
+        {
+            if (viewingFriendProfile || profileAvatarBusy || profile == null) return;
+            if (MessageBox.Show(this, "Убрать фото профиля?", "Аватар", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                ChangeAvatar("DELETE", null, null);
+        }
+
+        private void ChangeAvatar(string method, byte[] upload, string mediaType)
+        {
+            profileAvatarBusy = true;
+            UpdateAvatarActions(shownAvatarPath);
+            RunApi(method, "/api/profile/avatar", null, token, delegate(ApiResult result)
+            {
+                profileAvatarBusy = false;
+                if (!result.Ok)
+                {
+                    UpdateAvatarActions(shownAvatarPath);
+                    ShowStatus(result.Error);
+                    return;
+                }
+                string path = JsonValue.String(result.Data, "avatar_url");
+                if (profile != null) profile["avatar_url"] = path;
+                if (!viewingFriendProfile) ShowAvatar(path);
+                ShowStatus(method == "PUT" ? "Фото профиля обновлено." : "Фото профиля удалено.");
+            }, upload, mediaType);
+        }
+
         private void LoadProfileFields()
         {
-            profileIdentity.Text = "Аккаунт: " + JsonValue.String(profile, "username") +
-                "    PIN для добавления в друзья: " + JsonValue.String(profile, "pin");
-            profileStatus.Text = JsonValue.String(profile, "status");
-            profileAbout.Text = JsonValue.String(profile, "about");
+            ShowProfilePage(profile, true);
+        }
+
+        private void ShowProfilePage(Dictionary<string, object> data, bool own)
+        {
+            int version = ++profileViewVersion;
+            viewingFriendProfile = !own;
+            ClearProfilePostUndo();
+            RenderProfileSummary(data, own);
+            profileEditLink.Visible = own;
+            profilePmUserId = !own && JsonValue.Bool(data, "is_friend") ? JsonValue.Int(data, "id") : 0;
+            profilePmLink.Visible = profilePmUserId > 0;
+            ShowAvatar(JsonValue.String(data, "avatar_url"));
+            profileLayout.RowStyles[4].Height = own || profilePmUserId > 0 ? 24 : 0;
+            profileLayout.RowStyles[8].Height = own ? 58 : 0;
+            profileLayout.RowStyles[9].Height = own && deletedProfilePosts.Count == 0 ? 0 : 34;
+            ((TabPage)profileLayout.Parent).AutoScrollPosition = Point.Empty;
+            SetProfileEditing(false);
+            ownProfileButton.Visible = !own;
+            profilePostInput.Parent.Visible = own;
+            UpdateProfilePostActions();
+            LoadProfilePosts(JsonValue.Int(data, "id"), version);
+        }
+
+        private void SetProfileEditing(bool open)
+        {
+            open = open && !viewingFriendProfile && profile != null;
+            if (open && !profileEditing)
+            {
+                profileStatus.Text = JsonValue.String(profile, "status");
+                profileAbout.Text = WindowsNewlines(JsonValue.String(profile, "about"));
+                profileBirthDate.Text = JsonValue.String(profile, "birth_date");
+                profileShowPin.Checked = ShouldShowProfilePin(profile);
+            }
+            profileEditing = open;
+            profileEditor.Visible = open;
+            profileEditLink.Text = open ? "Скрыть редактирование" : "Редактировать профиль";
+            int editorHeight = 0;
+            if (open)
+                foreach (RowStyle row in profileEditor.RowStyles) editorHeight += (int)row.Height;
+            profileLayout.RowStyles[5].Height = editorHeight;
+            TabPage page = (TabPage)profileLayout.Parent;
+            ProfilePageResized(page, EventArgs.Empty);
+        }
+
+        private static readonly string[] ProfileBirthMonths = {
+            "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"
+        };
+        private static readonly string[] ProfileActivityMonths = {
+            "янв.", "февр.", "марта", "апр.", "мая", "июня", "июля", "авг.", "сент.", "окт.", "нояб.", "дек."
+        };
+
+        private static bool ShouldShowProfilePin(Dictionary<string, object> data)
+        {
+            return JsonValue.Bool(data, "show_pin");
+        }
+
+        private void RenderProfileSummary(Dictionary<string, object> data, bool own)
+        {
+            profileIdentity.Text = JsonValue.String(data, "username");
+            string pin = JsonValue.String(data, "pin");
+            bool showPin = pin.Length > 0;
+            profilePin.Text = showPin ? "PIN: " + pin : "";
+            profilePin.Visible = showPin;
+            ((TableLayoutPanel)profilePin.Parent).ColumnStyles[2].Width = showPin ? profilePin.PreferredWidth + 4 : 0;
+            bool showDetails = own || JsonValue.Bool(data, "is_friend");
+            DateTime birth;
+            string date = DateTime.TryParseExact(JsonValue.String(data, "birth_date"), "dd.MM.yyyy",
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out birth)
+                ? birth.Day + " " + ProfileBirthMonths[birth.Month - 1] + " " + birth.ToString("yyyy", System.Globalization.CultureInfo.InvariantCulture)
+                : "(не указан)";
+            profileBirthSummary.Text = showDetails ? "Дата рождения: " + date : "";
+            profileLayout.RowStyles[1].Height = showDetails ? 22 : 0;
+            profilePresence.Text = showDetails ? (JsonValue.Bool(data, "online") ? "В сети" :
+                FormatProfilePresence(JsonValue.String(data, "last_seen_at"), DateTime.Now)) : "";
+            string status = JsonValue.String(data, "status");
+            profileStatusSummary.Text = "Статус: " + (status.Length == 0 ? "Не указан" : status);
+            string about = JsonValue.String(data, "about");
+            profileAboutSummary.Text = about.Length == 0 ? "Пока ничего не написано." : WindowsNewlines(about);
+        }
+
+        private static string FormatProfilePresence(string value, DateTime now)
+        {
+            DateTime seen;
+            if (!DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out seen)) return "";
+            seen = seen.ToLocalTime();
+            string time = seen.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+            if (seen.Date == now.Date) return "Был в " + time;
+            if (seen.Date == now.Date.AddDays(-1)) return "Был вчера в " + time;
+            return "Был " + seen.Day + " " + ProfileActivityMonths[seen.Month - 1] +
+                (seen.Year == now.Year ? "" : " " + seen.Year) + " в " + time;
+        }
+
+        private void FriendProfileDoubleClicked(object sender, EventArgs e)
+        {
+            FriendItem friend = friendsList == null ? null : friendsList.SelectedItem as FriendItem;
+            if (friend == null) return;
+            int version = ++profileOpenVersion;
+            RunApi("GET", "/api/profile/user/" + friend.Id, null, token, delegate(ApiResult result)
+            {
+                if (version != profileOpenVersion) return;
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                Dictionary<string, object> friendProfile = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
+                if (friendProfile == null) { ShowStatus("Сервер вернул профиль в неожиданном формате."); return; }
+                ShowProfilePage(friendProfile, false);
+                tabs.SelectedIndex = 3;
+            });
+        }
+
+        private void LoadProfilePosts(int userId, int version)
+        {
+            profilePosts.Items.Clear();
+            profilePostText.Text = "Загрузка постов…";
+            if (userId <= 0) { profilePostText.Text = "Профиль не найден."; return; }
+            RunApi("GET", "/api/profile/user/" + userId + "/posts", null, token, delegate(ApiResult result)
+            {
+                if (version != profileViewVersion) return;
+                ArrayListCompat posts = result.Ok ? JsonValue.Array(JsonValue.Get(result.Data, "posts")) : null;
+                if (posts == null)
+                {
+                    profilePostText.Text = "Не удалось загрузить посты.";
+                    return;
+                }
+                profilePosts.BeginUpdate();
+                for (int i = 0; i < posts.Count; i++)
+                {
+                    ProfilePostItem item = new ProfilePostItem(posts[i]);
+                    if (item.Id > 0) profilePosts.Items.Add(item);
+                }
+                profilePosts.EndUpdate();
+                if (profilePosts.Items.Count > 0) profilePosts.SelectedIndex = 0;
+                else profilePostText.Text = "Постов пока нет.";
+            });
+        }
+
+        private void ProfilePostSelected(object sender, EventArgs e)
+        {
+            ProfilePostItem item = profilePosts.SelectedItem as ProfilePostItem;
+            profilePostText.Text = item == null ? "" : item.Date + Environment.NewLine + Environment.NewLine + WindowsNewlines(item.Content);
+            UpdateProfilePostActions();
+        }
+
+        private void UpdateProfilePostActions()
+        {
+            profilePostButton.Enabled = !viewingFriendProfile && !profilePostBusy && profile != null;
+            profilePostInput.ReadOnly = profilePostBusy;
+            profilePostRestore.Enabled = !profilePostBusy;
+        }
+
+        private void ProfilePostsMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right || viewingFriendProfile || profilePostBusy || profile == null) return;
+            int index = profilePosts.IndexFromPoint(e.Location);
+            if (index == ListBox.NoMatches || !profilePosts.GetItemRectangle(index).Contains(e.Location) ||
+                !(profilePosts.Items[index] is ProfilePostItem)) return;
+            profilePosts.SelectedIndex = index;
+            profilePostMenu.Show(profilePosts, e.Location);
+        }
+
+        private void PublishProfilePostClicked(object sender, EventArgs e)
+        {
+            if (viewingFriendProfile || profilePostBusy || profile == null) return;
+            string content = profilePostInput.Text.Trim();
+            if (content.Length == 0 || content.Length > 1000)
+            {
+                ShowStatus("Введите текст поста (от 1 до 1000 символов).");
+                return;
+            }
+            Dictionary<string, object> body = MakeObject();
+            body["content"] = content;
+            ChangeProfilePosts("POST", "/api/profile/posts", body);
+        }
+
+        private void DeleteProfilePostClicked(object sender, EventArgs e)
+        {
+            ProfilePostItem item = profilePosts.SelectedItem as ProfilePostItem;
+            if (viewingFriendProfile || profilePostBusy || item == null) return;
+            if (MessageBox.Show(this, "Удалить выбранный пост?", "Посты профиля", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            ChangeProfilePosts("DELETE", "/api/profile/posts/" + item.Id + "?undo=1", null);
+        }
+
+        private void RestoreProfilePostClicked(object sender, EventArgs e)
+        {
+            if (viewingFriendProfile || profilePostBusy || deletedProfilePosts.Count == 0) return;
+            Dictionary<string, object> body = MakeObject();
+            body["undo_token"] = deletedProfilePosts.Peek();
+            ChangeProfilePosts("POST", "/api/profile/posts/restore", body);
+        }
+
+        private void ClearProfilePostUndo()
+        {
+            profileUndoVersion++;
+            if (deletedProfilePosts.Count == 0) return;
+            deletedProfilePosts.Clear();
+            UpdateProfilePostUndo();
+        }
+
+        private void UpdateProfilePostUndo()
+        {
+            int count = deletedProfilePosts.Count;
+            profilePostRestore.Visible = !viewingFriendProfile && count > 0;
+            profilePostRestore.Text = count > 1 ? "Восстановить пост (" + count + ")" : "Восстановить пост";
+            profileLayout.RowStyles[9].Height = viewingFriendProfile || count > 0 ? 34 : 0;
+            ProfilePageResized(profileLayout.Parent, EventArgs.Empty);
+        }
+
+        private void ChangeProfilePosts(string method, string path, object body)
+        {
+            int undoVersion = profileUndoVersion;
+            bool restore = path == "/api/profile/posts/restore";
+            bool delete = method == "DELETE";
+            profilePostBusy = true;
+            UpdateProfilePostActions();
+            RunApi(method, path, body, token, delegate(ApiResult result)
+            {
+                profilePostBusy = false;
+                bool sameVisit = undoVersion == profileUndoVersion && !viewingFriendProfile;
+                if (sameVisit && delete && result.Ok)
+                {
+                    string undoToken = JsonValue.String(result.Data, "undo_token");
+                    if (undoToken.Length > 0) deletedProfilePosts.Push(undoToken);
+                }
+                if (sameVisit && restore && deletedProfilePosts.Count > 0 &&
+                    (result.Ok || result.StatusCode == 404 || result.StatusCode == 410))
+                    deletedProfilePosts.Pop();
+                UpdateProfilePostUndo();
+                UpdateProfilePostActions();
+                if (!result.Ok) { ShowStatus(result.Error); return; }
+                if (!delete && !restore) profilePostInput.Clear();
+                if (!viewingFriendProfile)
+                    LoadProfilePosts(JsonValue.Int(profile, "id"), ++profileViewVersion);
+                ShowStatus(restore ? "Пост восстановлен." : (delete ? "Пост удалён." : "Пост опубликован."), true);
+            });
+        }
+
+        private static string WindowsNewlines(string text)
+        {
+            return text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", Environment.NewLine);
         }
 
         private void SaveProfileClicked(object sender, EventArgs e)
         {
+            if (viewingFriendProfile || !profileEditing || !profileSaveButton.Enabled) return;
             Dictionary<string, object> body = MakeObject();
             body["status"] = profileStatus.Text;
             body["about"] = profileAbout.Text;
+            body["show_pin"] = profileShowPin.Checked;
+            string birth = profileBirthDate.Text.Trim();
+            if (birth != JsonValue.String(profile, "birth_date")) body["birth_date"] = birth;
+            profileSaveButton.Enabled = false;
             RunApi("PUT", "/api/profile", body, token, delegate(ApiResult result)
             {
+                profileSaveButton.Enabled = true;
                 if (!result.Ok) { ShowStatus(result.Error); return; }
-                profile = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
-                if (profile == null) { ShowStatus("Сервер не вернул обновлённый профиль."); return; }
-                LoadProfileFields();
+                Dictionary<string, object> updated = JsonValue.Object(JsonValue.Get(result.Data, "profile"));
+                if (updated == null) { ShowStatus("Сервер не вернул обновлённый профиль."); return; }
+                updated["avatar_url"] = JsonValue.String(profile, "avatar_url");
+                profile = updated;
+                if (!viewingFriendProfile)
+                {
+                    RenderProfileSummary(profile, true);
+                    SetProfileEditing(false);
+                }
                 ShowStatus("Профиль сохранён.");
             });
         }
@@ -2427,10 +3163,19 @@ namespace Tigrulya2000
                     ApplyThemeToControls(child);
                     continue;
                 }
-                if (child == notificationHeading || child == themeHeading)
+                if (child == notificationHeading || child == themeHeading || child == profileIdentity ||
+                    child == profilePin || child.Name == "profilePostsHeading" || child.Name == "profileAboutHeading")
                 {
                     ApplySettingsHeadingColors((Label)child);
                     continue;
+                }
+                if (child == profileAvatarPlaceholder) continue;
+                if (child == profileEditLink || child == profilePmLink)
+                {
+                    LinkLabel link = (LinkLabel)child;
+                    link.LinkColor = ThemeLabelForeColor();
+                    link.ActiveLinkColor = link.LinkColor;
+                    link.LinkBehavior = LinkBehavior.AlwaysUnderline;
                 }
                 bool inputControl = child is TextBox || child is ListBox || child is ComboBox;
                 child.BackColor = inputControl
@@ -2629,6 +3374,9 @@ namespace Tigrulya2000
             chatSendBusy = false;
             pmBusy = false;
             pmSendBusy = false;
+            profilePostBusy = false;
+            profileAvatarBusy = false;
+            shownAvatarPath = "";
             refreshBusy = false;
             token = "";
             chatTimer.Stop();
@@ -2676,7 +3424,17 @@ namespace Tigrulya2000
 
         private void ShowStatus(string message)
         {
-            if (appStatus != null) appStatus.Text = String.IsNullOrEmpty(message) ? "Готово." : message;
+            ShowStatus(message, false);
+        }
+
+        private void ShowStatus(string message, bool temporary)
+        {
+            statusTimer.Stop();
+            if (appStatus != null)
+            {
+                appStatus.Text = String.IsNullOrEmpty(message) ? "Подключено к " + serverUrl : message;
+                if (temporary) statusTimer.Start();
+            }
             else if (loginMessage != null) loginMessage.Text = message;
         }
 
@@ -2751,6 +3509,26 @@ namespace Tigrulya2000
             Dictionary<string, object> result = MakeObject();
             for (int i = 0; i < ThemeKeys.Length; i++) result[ThemeKeys[i]] = values[safeIndex][i];
             return result;
+        }
+
+        private sealed class ProfilePostItem
+        {
+            public readonly long Id;
+            public readonly string Content;
+            public readonly string Date;
+
+            public ProfilePostItem(object value)
+            {
+                Id = LongValue(JsonValue.Get(value, "id"));
+                Content = JsonValue.String(value, "content");
+                DateTime parsed;
+                Date = DateTime.TryParse(JsonValue.String(value, "created_at"),
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out parsed)
+                    ? parsed.ToString("dd.MM.yyyy HH:mm") : "Дата неизвестна";
+            }
+
+            public override string ToString() { return Date + " • " + TrimPreview(OneLine(Content), 70); }
         }
 
         private sealed class FriendItem
