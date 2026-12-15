@@ -242,7 +242,7 @@ namespace Tigrulya2000
 
         public MainForm()
         {
-            Text = "Tigrulya2000";
+            Text = "Tigrulya2000 " + ClientVersion.Display;
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch (ArgumentException) { }
             catch (Win32Exception) { }
