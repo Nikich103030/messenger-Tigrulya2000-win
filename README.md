@@ -26,15 +26,6 @@
   Windows виде.
 - Полноэкранный режим и открытие HTTP/HTTPS-ссылок в браузере.
 
-## Получение исходного кода
-
-```bat
-git clone https://github.com/Nikich103030/messenger-Tigrulya2000-win.git
-cd messenger-Tigrulya2000-win
-```
-
-Для приватного репозитория GitHub потребуется авторизоваться.
-
 ## Сборка
 
 Проект нацелен на .NET Framework 2.0. Для сборки нужна Windows-среда с
